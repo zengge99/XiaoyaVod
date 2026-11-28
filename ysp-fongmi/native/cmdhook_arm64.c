@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -36,131 +37,47 @@ static void flog(const char *fmt, ...) {
 }
 
 static void crash_sig(int sig, siginfo_t *si, void *ctx) {
-    FILE *f;
-    static const char *cpaths[] = {
-        "/sdcard/TV/ysp_crash.log",
-        "/storage/emulated/0/Android/data/com.oktv.box/files/ysp_crash.log",
-        "/data/local/tmp/ysp_crash.log"
-    };
-    int i;
-    f = NULL;
-    for (i = 0; i < 3; i++) {
-        f = fopen(cpaths[i], "w");
-        if (f) break;
-    }
-    if (f) {
+    char buf[1024];
+    int n;
+    int fd = open("/sdcard/TV/ysp_crash.log", O_CREAT|O_WRONLY|O_TRUNC, 0666);
+    if (fd < 0) fd = open("/data/local/tmp/ysp_crash.log", O_CREAT|O_WRONLY|O_TRUNC, 0666);
+    if (fd >= 0) {
         ucontext_t *uc = (ucontext_t*)ctx;
-        unsigned long pc = 0, lr = 0, sp = 0;
+        unsigned long pc = 0, lr = 0, sp = 0, fp = 0;
         if (uc) {
             pc = (unsigned long)uc->uc_mcontext.pc;
             lr = (unsigned long)uc->uc_mcontext.regs[30];
             sp = (unsigned long)uc->uc_mcontext.sp;
+            fp = (unsigned long)uc->uc_mcontext.regs[29];
         }
-        fprintf(f, "SIGNAL=%d SIADDR=%p\n", sig, si ? si->si_addr : 0);
-        fprintf(f, "PC=%p LR=%p SP=%p\n", (void*)pc, (void*)lr, (void*)sp);
-        if (uc) {
-            int r;
-            for (r = 0; r < 30; r += 4)
-                fprintf(f, "x%d=%lx x%d=%lx x%d=%lx x%d=%lx\n", r,
-                    (unsigned long)uc->uc_mcontext.regs[r],
-                    r+1, (unsigned long)uc->uc_mcontext.regs[r+1],
-                    r+2, (unsigned long)uc->uc_mcontext.regs[r+2],
-                    r+3, (unsigned long)uc->uc_mcontext.regs[r+3]);
-        }
+        n = snprintf(buf, sizeof(buf), "SIGNAL=%d PC=%p LR=%p SP=%p FP=%p\n", sig, (void*)pc, (void*)lr, (void*)sp, (void*)fp);
+        write(fd, buf, n);
         {
-            FILE *m = fopen("/proc/self/maps", "r");
-            if (m) {
-                char line[512];
-                unsigned long a, b;
-                fputs("--- MAPS PC/LR ---\n", f);
-                while (fgets(line, sizeof(line), m)) {
-                    if (sscanf(line, "%lx-%lx", &a, &b) == 2 &&
-                        ((pc >= a && pc < b) || (lr >= a && lr < b)))
-                        fputs(line, f);
-                }
-                fclose(m);
-            }
-        }
-        {
-            static unsigned long ranges[96][2];
-            static char rpaths[96][96];
-            int nr = 0;
-            FILE *m = fopen("/proc/self/maps", "r");
-            if (m) {
-                char line[512];
-                while (fgets(line, sizeof(line), m) && nr < 96) {
-                    unsigned long a, b;
-                    char perms[8];
-                    if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) == 3 && strchr(perms, 'x')) {
-                        char *slash;
-                        char *nl;
-                        ranges[nr][0] = a;
-                        ranges[nr][1] = b;
-                        slash = strchr(line, '/');
-                        if (slash) {
-                            strncpy(rpaths[nr], slash, 95);
-                            rpaths[nr][95] = '\0';
-                            nl = strchr(rpaths[nr], '\n');
-                            if (nl) *nl = '\0';
-                        } else rpaths[nr][0] = '\0';
-                        nr++;
-                    }
-                }
-                fclose(m);
-            }
-            if (sp > 0x1000) {
-                unsigned long *st = (unsigned long*)(sp & ~7UL);
-                int k, j;
-                fputs("--- STACK ---\n", f);
-                for (k = 0; k < 96; k++) {
-                    unsigned long v = st[k];
-                    int hit = 0;
-                    for (j = 0; j < nr; j++) {
-                        if (v >= ranges[j][0] && v < ranges[j][1]) {
-                            fprintf(f, "SP%+03d=%lx -> %s +0x%lx\n", k*8, v,
-                                rpaths[j][0] ? rpaths[j] : "[anon]", v - ranges[j][0]);
-                            hit = 1;
-                            break;
-                        }
-                    }
-                    if (!hit) fprintf(f, "SP%+03d=%lx\n", k*8, v);
-                }
-            }
-        }
-        if (uc) {
-            unsigned long fp = (unsigned long)uc->uc_mcontext.regs[29];
             int i;
-            fputs("--- FP CHAIN ---\n", f);
-            for (i = 0; i < 40 && fp > 0x1000; i++) {
-                unsigned long *fr = (unsigned long*)fp;
+            unsigned long cur = fp;
+            for (i = 0; i < 16 && cur > 0x1000 && (cur & 7) == 0; i++) {
+                unsigned long *fr = (unsigned long*)cur;
                 unsigned long ret = fr[1];
-                FILE *m = fopen("/proc/self/maps", "r");
-                fprintf(f, "FP[%02d] fp=%lx ret=%lx", i, fp, ret);
-                if (m) {
-                    char line[512];
-                    unsigned long a, b;
-                    while (fgets(line, sizeof(line), m)) {
-                        if (sscanf(line, "%lx-%lx", &a, &b) == 2 && ret >= a && ret < b) {
-                            char *slash = strchr(line, '/');
-                            fprintf(f, "  -> %s +0x%lx", slash ? slash : "[anon]", ret - a);
-                            break;
-                        }
-                    }
-                    fclose(m);
-                }
-                fputc('\n', f);
-                if (!fr[0]) break;
-                fp = fr[0];
+                unsigned long next = fr[0];
+                n = snprintf(buf, sizeof(buf), "FP[%02d] fp=%lx ret=%lx next=%lx\n", i, cur, ret, next);
+                write(fd, buf, n);
+                if (!next || next == cur) break;
+                cur = next;
             }
         }
-        fflush(f);
-        fclose(f);
+        close(fd);
     }
     _exit(128 + sig);
 }
 
 typedef ssize_t (*read_fn)(int, void*, size_t);
 typedef size_t (*fread_fn)(void*, size_t, size_t, void*);
+typedef void (*abortmsg_fn)(const char*);
+static abortmsg_fn real_abortmsg;
+static void my_abortmsg(const char *s) {
+    if (s) flog("ABORT_MSG=%s\n", s);
+    if (real_abortmsg) real_abortmsg(s);
+}
 static read_fn real_read;
 static fread_fn real_fread;
 static const char *FAKE = "com.cctv.yangshipin.app.androidp";
@@ -262,6 +179,8 @@ JNIEXPORT void JNICALL Java_com_github_catvod_spider_Ysp_installCmdHook(JNIEnv *
     if (b2) {
         hook_got(b2, 0x150f28, (void*)my_fread);
         hook_got(b2, 0x151068, (void*)my_read);
+        real_abortmsg = (abortmsg_fn)dlsym(RTLD_DEFAULT, "android_set_abort_message");
+        if (real_abortmsg) hook_got(b2, 0x151470, (void*)my_abortmsg);
     }
     flog("ALL_GOT_HOOKED\n");
     LOGI("ALL_GOT_HOOKED");
