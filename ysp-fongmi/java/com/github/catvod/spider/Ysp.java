@@ -35,6 +35,9 @@ import java.util.concurrent.Future;
 public class Ysp extends Spider {
     private Context ctx;
     private static Context appCtx;
+
+    static { showDiag("YSP CLASS_LOAD"); }
+    public Ysp() { showDiag("YSP CTOR"); }
     private static final int PROXY_PORT = 18089;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
@@ -294,11 +297,15 @@ public class Ysp extends Spider {
 
     private static void showDiag(final String s) {
         try {
-            final Context c = appCtx;
-            if (c == null) return;
+            Context c = appCtx;
+            if (c == null) {
+                try { c = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null); } catch (Throwable t) {}
+            }
+            final Context fc = c;
+            if (fc == null) return;
             new Handler(Looper.getMainLooper()).post(new Runnable() {
                 public void run() {
-                    try { Toast.makeText(c, s, Toast.LENGTH_LONG).show(); } catch (Throwable ignore) {}
+                    try { Toast.makeText(fc, s, Toast.LENGTH_LONG).show(); } catch (Throwable ignore) {}
                 }
             });
         } catch (Throwable ignore) {}
