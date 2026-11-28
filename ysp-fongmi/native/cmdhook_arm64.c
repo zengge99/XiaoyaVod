@@ -81,12 +81,51 @@ static void crash_sig(int sig, siginfo_t *si, void *ctx) {
                 fclose(m);
             }
         }
-        if (sp > 0x1000) {
-            unsigned long *st = (unsigned long*)(sp & ~7UL);
-            int k;
-            fputs("--- STACK ---\n", f);
-            for (k = 0; k < 12; k++)
-                fprintf(f, "SP%+03d=%lx\n", k*8, st[k]);
+        {
+            static unsigned long ranges[96][2];
+            static char rpaths[96][96];
+            int nr = 0;
+            FILE *m = fopen("/proc/self/maps", "r");
+            if (m) {
+                char line[512];
+                while (fgets(line, sizeof(line), m) && nr < 96) {
+                    unsigned long a, b;
+                    char perms[8];
+                    if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) == 3 && strchr(perms, 'x')) {
+                        char *slash;
+                        char *nl;
+                        ranges[nr][0] = a;
+                        ranges[nr][1] = b;
+                        slash = strchr(line, '/');
+                        if (slash) {
+                            strncpy(rpaths[nr], slash, 95);
+                            rpaths[nr][95] = '\0';
+                            nl = strchr(rpaths[nr], '\n');
+                            if (nl) *nl = '\0';
+                        } else rpaths[nr][0] = '\0';
+                        nr++;
+                    }
+                }
+                fclose(m);
+            }
+            if (sp > 0x1000) {
+                unsigned long *st = (unsigned long*)(sp & ~7UL);
+                int k, j;
+                fputs("--- STACK ---\n", f);
+                for (k = 0; k < 96; k++) {
+                    unsigned long v = st[k];
+                    int hit = 0;
+                    for (j = 0; j < nr; j++) {
+                        if (v >= ranges[j][0] && v < ranges[j][1]) {
+                            fprintf(f, "SP%+03d=%lx -> %s +0x%lx\n", k*8, v,
+                                rpaths[j][0] ? rpaths[j] : "[anon]", v - ranges[j][0]);
+                            hit = 1;
+                            break;
+                        }
+                    }
+                    if (!hit) fprintf(f, "SP%+03d=%lx\n", k*8, v);
+                }
+            }
         }
         if (uc) {
             unsigned long fp = (unsigned long)uc->uc_mcontext.regs[29];
