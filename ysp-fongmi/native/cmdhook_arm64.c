@@ -88,6 +88,32 @@ static void crash_sig(int sig, siginfo_t *si, void *ctx) {
             for (k = 0; k < 12; k++)
                 fprintf(f, "SP%+03d=%lx\n", k*8, st[k]);
         }
+        if (uc) {
+            unsigned long fp = (unsigned long)uc->uc_mcontext.regs[29];
+            int i;
+            fputs("--- FP CHAIN ---\n", f);
+            for (i = 0; i < 40 && fp > 0x1000; i++) {
+                unsigned long *fr = (unsigned long*)fp;
+                unsigned long ret = fr[1];
+                FILE *m = fopen("/proc/self/maps", "r");
+                fprintf(f, "FP[%02d] fp=%lx ret=%lx", i, fp, ret);
+                if (m) {
+                    char line[512];
+                    unsigned long a, b;
+                    while (fgets(line, sizeof(line), m)) {
+                        if (sscanf(line, "%lx-%lx", &a, &b) == 2 && ret >= a && ret < b) {
+                            char *slash = strchr(line, '/');
+                            fprintf(f, "  -> %s +0x%lx", slash ? slash : "[anon]", ret - a);
+                            break;
+                        }
+                    }
+                    fclose(m);
+                }
+                fputc('\n', f);
+                if (!fr[0]) break;
+                fp = fr[0];
+            }
+        }
         fflush(f);
         fclose(f);
     }
