@@ -16,6 +16,7 @@ Remove-Item -Recurse -Force build\yclass -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path build\yclass | Out-Null
 & javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR;stubs" -d build\yclass `
   "stubs\com\github\catvod\crawler\Spider.java" `
+  "stubs\com\github\catvod\spider\Init.java" `
   "stubs\com\ysp\tv\player\CctvDrmSegmentDecryptor.java" `
   "java\com\ysp\svc\NetBridge.java" `
   "java\com\github\catvod\spider\Ysp.java"
@@ -28,6 +29,7 @@ $yspClasses = Get-ChildItem "build\yclass\com\github\catvod\spider\Ysp*.class" |
 & $D8 --output build\finaldex\ `
   "prebuilt\classes3.dex" `
   "build\yclass\com\github\catvod\crawler\Spider.class" `
+  "build\yclass\com\github\catvod\spider\Init.class" `
   "build\yclass\com\ysp\svc\NetBridge.class" `
   $yspClasses
 if ($LASTEXITCODE -ne 0) { throw "d8 失败" }

@@ -14,6 +14,7 @@ echo "=== 1. 编译 Java ==="
 rm -rf build/yclass && mkdir -p build/yclass
 javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR:stubs" -d build/yclass \
   stubs/com/github/catvod/crawler/Spider.java \
+  stubs/com/github/catvod/spider/Init.java \
   java/com/ysp/svc/NetBridge.java \
   java/com/github/catvod/spider/Ysp.java
 
@@ -22,6 +23,7 @@ rm -rf build/finaldex && mkdir -p build/finaldex
 "$D8" --output build/finaldex/ \
   prebuilt/classes3.dex \
   build/yclass/com/github/catvod/crawler/Spider.class \
+  build/yclass/com/github/catvod/spider/Init.class \
   build/yclass/com/ysp/svc/NetBridge.class \
   build/yclass/com/github/catvod/spider/Ysp*.class
 
