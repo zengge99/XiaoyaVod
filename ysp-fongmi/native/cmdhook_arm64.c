@@ -50,8 +50,44 @@ static void crash_sig(int sig, siginfo_t *si, void *ctx) {
     }
     if (f) {
         ucontext_t *uc = (ucontext_t*)ctx;
+        unsigned long pc = 0, lr = 0, sp = 0;
+        if (uc) {
+            pc = (unsigned long)uc->uc_mcontext.pc;
+            lr = (unsigned long)uc->uc_mcontext.regs[30];
+            sp = (unsigned long)uc->uc_mcontext.sp;
+        }
         fprintf(f, "SIGNAL=%d SIADDR=%p\n", sig, si ? si->si_addr : 0);
-        if (uc) fprintf(f, "PC=%p LR=%p SP=%p\n", (void*)uc->uc_mcontext.pc, (void*)uc->uc_mcontext.regs[30], (void*)uc->uc_mcontext.sp);
+        fprintf(f, "PC=%p LR=%p SP=%p\n", (void*)pc, (void*)lr, (void*)sp);
+        if (uc) {
+            int r;
+            for (r = 0; r < 30; r += 4)
+                fprintf(f, "x%d=%lx x%d=%lx x%d=%lx x%d=%lx\n", r,
+                    (unsigned long)uc->uc_mcontext.regs[r],
+                    r+1, (unsigned long)uc->uc_mcontext.regs[r+1],
+                    r+2, (unsigned long)uc->uc_mcontext.regs[r+2],
+                    r+3, (unsigned long)uc->uc_mcontext.regs[r+3]);
+        }
+        {
+            FILE *m = fopen("/proc/self/maps", "r");
+            if (m) {
+                char line[512];
+                unsigned long a, b;
+                fputs("--- MAPS PC/LR ---\n", f);
+                while (fgets(line, sizeof(line), m)) {
+                    if (sscanf(line, "%lx-%lx", &a, &b) == 2 &&
+                        ((pc >= a && pc < b) || (lr >= a && lr < b)))
+                        fputs(line, f);
+                }
+                fclose(m);
+            }
+        }
+        if (sp > 0x1000) {
+            unsigned long *st = (unsigned long*)(sp & ~7UL);
+            int k;
+            fputs("--- STACK ---\n", f);
+            for (k = 0; k < 12; k++)
+                fprintf(f, "SP%+03d=%lx\n", k*8, st[k]);
+        }
         fflush(f);
         fclose(f);
     }
