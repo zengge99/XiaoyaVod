@@ -4,7 +4,6 @@ import android.content.Context;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
-import android.widget.Toast;
 import com.github.catvod.crawler.Spider;
 import com.ysp.svc.NetBridge;
 import com.ysp.tv.ckey.CKey;
@@ -34,10 +33,6 @@ import java.util.concurrent.Future;
 
 public class Ysp extends Spider {
     private Context ctx;
-    private static Context appCtx;
-
-    static { showDiag("YSP CLASS_LOAD"); }
-    public Ysp() { showDiag("YSP CTOR"); }
     private static final int PROXY_PORT = 18089;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
@@ -295,21 +290,6 @@ public class Ysp extends Spider {
 
     private static void installCrashHandler() { jlog("CRASH_HANDLER_SKIP"); }
 
-    private static void showDiag(final String s) {
-        try {
-            Context c = appCtx;
-            if (c == null) {
-                try { c = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null); } catch (Throwable t) {}
-            }
-            final Context fc = c;
-            if (fc == null) return;
-            new Handler(Looper.getMainLooper()).post(new Runnable() {
-                public void run() {
-                    try { Toast.makeText(fc, s, Toast.LENGTH_LONG).show(); } catch (Throwable ignore) {}
-                }
-            });
-        } catch (Throwable ignore) {}
-    }
 
     private static final String LIVEINFO =
         "https://liveinfo.ysp.cctv.cn/?spacode=7&app_version=305060&spwm=2&hevclv=26&platform=4330303&sdtfrom=v5028"
@@ -394,8 +374,6 @@ public class Ysp extends Spider {
     @Override
     public void init(Context context) throws Exception {
         ctx = context;
-        appCtx = context;
-        showDiag("YSP INIT " + System.currentTimeMillis());
         jlog("INIT pkg=" + context.getPackageName() + " arch=" + System.getProperty("os.arch"));
         installCrashHandler();
         try { loadSo(context, "cmdhook"); } catch (Throwable t) { jlog("HOOK_SO_FAIL " + t); }

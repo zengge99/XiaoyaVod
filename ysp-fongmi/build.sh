@@ -7,8 +7,8 @@ cd "$ROOT"
 echo "=== 环境要求 ==="
 echo "JDK 8+ (javac), Android SDK build-tools (d8), NDK clang-18 (可选, 重建 hook so 用)"
 : "${ANDROID_HOME:?请设置 ANDROID_HOME}"
-ANDROID_JAR="${ANDROID_HOME}/platforms/android-34/android.jar"
-D8="${ANDROID_HOME}/build-tools/34.0.0/d8"
+ANDROID_JAR="${ANDROID_HOME}/platforms/android-33/android.jar"
+D8="${ANDROID_HOME}/build-tools/33.0.1/d8"
 
 echo "=== 1. 编译 Java ==="
 rm -rf build/yclass && mkdir -p build/yclass
@@ -20,7 +20,7 @@ javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR:stubs" -d build/ycla
 
 echo "=== 2. d8 合并 dex（预编译的 cKey/BssIdentity dex + 本次 Java） ==="
 rm -rf build/finaldex && mkdir -p build/finaldex
-"$D8" --output build/finaldex/ \
+"$D8" --min-api 21 --output build/finaldex/ \
   prebuilt/classes3.dex \
   build/yclass/com/github/catvod/crawler/Spider.class \
   build/yclass/com/github/catvod/spider/Init.class \
