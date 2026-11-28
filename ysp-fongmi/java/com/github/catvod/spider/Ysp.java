@@ -2,6 +2,9 @@ package com.github.catvod.spider;
 
 import android.content.Context;
 import android.os.Environment;
+import android.widget.Toast;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Handler;
 import android.os.Looper;
 import com.github.catvod.crawler.Spider;
@@ -32,6 +35,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 public class Ysp extends Spider {
+    static {
+        try {
+            final Context c = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+            if (c != null) new Handler(Looper.getMainLooper()).post(new Runnable(){ public void run(){ try { Toast.makeText(c, "YSP MIN CLASS_LOAD", Toast.LENGTH_LONG).show(); } catch(Throwable t){} }});
+        } catch(Throwable t){}
+    }
     private Context ctx;
     private static final int PROXY_PORT = 18089;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();

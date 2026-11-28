@@ -17,6 +17,7 @@ New-Item -ItemType Directory -Force -Path build\yclass | Out-Null
 & javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR;stubs" -d build\yclass `
   "stubs\com\github\catvod\crawler\Spider.java" `
   "stubs\com\github\catvod\spider\Init.java" `
+  "stubs\com\ysp\tv\ckey\CKey.java" `
   "stubs\com\ysp\tv\player\CctvDrmSegmentDecryptor.java" `
   "java\com\ysp\svc\NetBridge.java" `
   "java\com\github\catvod\spider\Ysp.java"
@@ -27,9 +28,10 @@ Remove-Item -Recurse -Force build\finaldex -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path build\finaldex | Out-Null
 $yspClasses = Get-ChildItem "build\yclass\com\github\catvod\spider\Ysp*.class" | ForEach-Object { $_.FullName }
 & $D8 --min-api 21 --output build\finaldex\ `
-  "prebuilt\classes3.dex" `
   "build\yclass\com\github\catvod\crawler\Spider.class" `
   "build\yclass\com\github\catvod\spider\Init.class" `
+  "build\yclass\com\ysp\tv\ckey\CKey.class" `
+  "build\yclass\com\ysp\tv\player\CctvDrmSegmentDecryptor.class" `
   "build\yclass\com\ysp\svc\NetBridge.class" `
   $yspClasses
 if ($LASTEXITCODE -ne 0) { throw "d8 失败" }
@@ -38,13 +40,11 @@ Write-Host "=== 3. 打包 jar（7z store, 含 v7/arm64 so） ==="
 Remove-Item -Recurse -Force build\jarout -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path build\jarout\lib\armeabi-v7a, build\jarout\lib\arm64-v8a | Out-Null
 Copy-Item "build\finaldex\classes.dex" "build\jarout\classes.dex"
-Copy-Item "prebuilt\armeabi-v7a\*.so" "build\jarout\lib\armeabi-v7a\"
-Copy-Item "prebuilt\arm64-v8a\*.so" "build\jarout\lib\arm64-v8a\"
 Remove-Item -Force ysp_spider.jar -ErrorAction SilentlyContinue
 Push-Location build\jarout
 $sevenZip = "C:\Program Files\7-Zip\7z.exe"
 if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
-& $sevenZip a -tzip -mx=0 -y ..\..\ysp_spider.jar classes.dex "lib\armeabi-v7a\*.so" "lib\arm64-v8a\*.so" | Out-Null
+& $sevenZip a -tzip -mx=0 -y ..\..\ysp_spider.jar classes.dex | Out-Null
 Pop-Location
 if (-not (Test-Path ysp_spider.jar)) { throw "ysp_spider.jar 打包失败" }
 

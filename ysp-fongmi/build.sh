@@ -15,24 +15,26 @@ rm -rf build/yclass && mkdir -p build/yclass
 javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR:stubs" -d build/yclass \
   stubs/com/github/catvod/crawler/Spider.java \
   stubs/com/github/catvod/spider/Init.java \
+  stubs/com/ysp/tv/ckey/CKey.java \
+  stubs/com/ysp/tv/player/CctvDrmSegmentDecryptor.java \
   java/com/ysp/svc/NetBridge.java \
   java/com/github/catvod/spider/Ysp.java
 
 echo "=== 2. d8 合并 dex（预编译的 cKey/BssIdentity dex + 本次 Java） ==="
 rm -rf build/finaldex && mkdir -p build/finaldex
 "$D8" --min-api 21 --output build/finaldex/ \
-  prebuilt/classes3.dex \
   build/yclass/com/github/catvod/crawler/Spider.class \
   build/yclass/com/github/catvod/spider/Init.class \
+  build/yclass/com/ysp/tv/ckey/CKey.class \
+  build/yclass/com/ysp/tv/player/CctvDrmSegmentDecryptor.class \
   build/yclass/com/ysp/svc/NetBridge.class \
   build/yclass/com/github/catvod/spider/Ysp*.class
 
 echo "=== 3. 打包 jar（含 v7/arm64 两套 so） ==="
 rm -rf build/jarout && mkdir -p build/jarout/lib/armeabi-v7a build/jarout/lib/arm64-v8a
 cp build/finaldex/classes.dex build/jarout/
-cp prebuilt/armeabi-v7a/*.so build/jarout/lib/armeabi-v7a/
-cp prebuilt/arm64-v8a/*.so build/jarout/lib/arm64-v8a/
-( cd build/jarout && zip -q -0 ../../ysp_spider.jar classes.dex lib/armeabi-v7a/*.so lib/arm64-v8a/*.so )
+rm -f "$ROOT/ysp_spider.jar"
+( cd build/jarout && zip -q -0 ../../ysp_spider.jar classes.dex )
 
 echo "=== 4. 生成 md5 ==="
 md5sum "$ROOT/ysp_spider.jar" | cut -d' ' -f1 | tr -d '\n' > "$ROOT/ysp_spider.jar.md5"
