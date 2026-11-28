@@ -7,7 +7,7 @@ Set-Location $ROOT
 $ANDROID_HOME = $env:ANDROID_HOME
 if (-not $ANDROID_HOME) { throw "ANDROID_HOME 未设置" }
 $ANDROID_JAR = Join-Path $ANDROID_HOME "platforms\android-33\android.jar"
-$D8 = Join-Path $ANDROID_HOME "build-tools\33.0.1\d8.bat"
+$D8 = Join-Path $ANDROID_HOME "build-tools\34.0.0\d8.bat"
 if (-not (Test-Path $ANDROID_JAR)) { throw "缺少 $ANDROID_JAR" }
 if (-not (Test-Path $D8)) { throw "缺少 $D8" }
 
