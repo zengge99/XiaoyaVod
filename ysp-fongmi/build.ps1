@@ -6,7 +6,7 @@ Set-Location $ROOT
 
 $ANDROID_HOME = $env:ANDROID_HOME
 if (-not $ANDROID_HOME) { throw "ANDROID_HOME 未设置" }
-$ANDROID_JAR = Join-Path $ANDROID_HOME "platforms\android-33\android.jar"
+$ANDROID_JAR = Join-Path $ANDROID_HOME "platforms\android-34\android.jar"
 $D8 = Join-Path $ANDROID_HOME "build-tools\34.0.0\d8.bat"
 if (-not (Test-Path $ANDROID_JAR)) { throw "缺少 $ANDROID_JAR" }
 if (-not (Test-Path $D8)) { throw "缺少 $D8" }
@@ -16,7 +16,6 @@ Remove-Item -Recurse -Force build\yclass -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path build\yclass | Out-Null
 & javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR;stubs" -d build\yclass `
   "stubs\com\github\catvod\crawler\Spider.java" `
-  "stubs\com\github\catvod\spider\Init.java" `
   "stubs\com\ysp\tv\player\CctvDrmSegmentDecryptor.java" `
   "java\com\ysp\svc\NetBridge.java" `
   "java\com\github\catvod\spider\Ysp.java"
@@ -26,10 +25,9 @@ Write-Host "=== 2. d8 合并 dex ==="
 Remove-Item -Recurse -Force build\finaldex -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path build\finaldex | Out-Null
 $yspClasses = Get-ChildItem "build\yclass\com\github\catvod\spider\Ysp*.class" | ForEach-Object { $_.FullName }
-& $D8 --min-api 21 --output build\finaldex\ `
+& $D8 --output build\finaldex\ `
   "prebuilt\classes3.dex" `
   "build\yclass\com\github\catvod\crawler\Spider.class" `
-  "build\yclass\com\github\catvod\spider\Init.class" `
   "build\yclass\com\ysp\svc\NetBridge.class" `
   $yspClasses
 if ($LASTEXITCODE -ne 0) { throw "d8 失败" }
