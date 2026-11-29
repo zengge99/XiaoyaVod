@@ -34,7 +34,8 @@ public class Ysp extends Spider {
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
     private static final String CACHE_FILE = "/sdcard/Android/data/com.fongmi.android.tv/files/ysp_live_cache_v3.txt";
-    private static final long CACHE_TTL = 30000;
+    private static final long CACHE_TTL = 240000;
+    private static volatile long serverOffsetSec = 0;
     private static final String[] ENC_CNLID = {"2027248701","2027248801","2027248901","2027249001","2027249401","2029810301"};
 
     private static boolean isEncrypted(String cnlid) {
@@ -123,7 +124,7 @@ public class Ysp extends Spider {
     private static byte[] fetchUrlBytes(String u) {
         try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
-            c.setRequestProperty("User-Agent", "Mozilla/5.0");
+            c.setRequestProperty("User-Agent", "qqlive");
             c.setRequestProperty("Referer", "https://www.yangshipin.cn/");
             c.setConnectTimeout(8000); c.setReadTimeout(8000);
             int code = c.getResponseCode();
@@ -137,19 +138,54 @@ public class Ysp extends Spider {
         } catch (Throwable t) { jlog("FETCH_ERR=" + t); return null; }
     }
 
+    private static void refreshServerTime() {
+        try {
+            long local = System.currentTimeMillis() / 1000;
+            String u = "https://playvv.ysp.cctv.cn/checktime?otype=ojson&guid=" + CKey.INSTANCE.getGUID()
+                + "&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
+            String resp = NetBridge.get(u);
+            int bar = resp.indexOf('|');
+            String body = bar >= 0 ? resp.substring(bar + 1) : resp;
+            JSONObject jo = new JSONObject(body);
+            long t = jo.optLong("t", 0);
+            if (t > 0) { serverOffsetSec = t - local; jlog("CHECKTIME offset=" + serverOffsetSec + " t=" + t); }
+        } catch (Throwable t) { jlog("CHECKTIME_ERR " + t); }
+    }
+
+    private static String applyRevoi(String pu, JSONObject jo) {
+        try {
+            String chanll = jo.optString("chanll", "");
+            if (chanll.isEmpty() || !pu.startsWith("http")) return pu;
+            String code = new JSONObject(chanll).optString("code", "");
+            if (code.isEmpty()) return pu;
+            String rv = CKey.INSTANCE.revoi(code);
+            if (rv == null || rv.length() < 32) { jlog("REVOI short len=" + (rv == null ? -1 : rv.length())); return pu; }
+            int q = pu.indexOf('?');
+            String path = q >= 0 ? pu.substring(0, q) : pu;
+            String query = q >= 0 ? pu.substring(q) : "";
+            int slash = path.lastIndexOf('/');
+            String name = path.substring(slash + 1);
+            int dot = name.lastIndexOf(".m3u8");
+            if (dot > 0 && !name.contains("_dlna")) name = name.substring(0, dot) + "_dlna" + name.substring(dot);
+            String out = path.substring(0, slash + 1) + name + query + "&revoi=" + rv + "&encrypt=0";
+            jlog("REVOI ok len=" + rv.length() + " dlna=" + name.contains("_dlna"));
+            return out;
+        } catch (Throwable t) { jlog("REVOI_ERR " + t); return pu; }
+    }
+
     private static String freshPlayurl(int idx) {
         try {
             if (idx < 0 || idx >= CHANNELS.length) return null;
             String[] ch = CHANNELS[idx];
-            long tick = System.currentTimeMillis() / 1000;
-            String ck = CKey.INSTANCE.generate(tick, ch[2]);
+            long tick = System.currentTimeMillis() / 1000 + serverOffsetSec;
+            String ck = CKey.INSTANCE.generate(tick, ch[2], CKey.INSTANCE.getDLNA_FLAGS());
             String url = LIVEINFO
                 + "&cnlid=" + ch[2] + "&livepid=" + ch[3]
                 + (ch[4].isEmpty() ? "" : "&program_id=" + ch[4])
                 + "&cKey=" + ck + "&fntick=" + tick
                 + "&guid=" + CKey.INSTANCE.getGUID()
                 + "&estid=" + URLEncoder.encode(CKey.INSTANCE.estId(), "UTF-8")
-                + "&flowid=" + ch[2] + "_" + tick + "_4330303&randnum=" + Math.random();
+                + "&flowid=" + ch[2] + tick + "_4330303&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
             String resp = NetBridge.get(url);
             int bar = resp.indexOf('|');
             String body = bar >= 0 ? resp.substring(bar + 1) : resp;
@@ -157,6 +193,7 @@ public class Ysp extends Spider {
             if (jo.optInt("iretcode", -1) != 0) { jlog("FRESH_IRET " + ch[1] + " " + jo.optInt("iretcode",-1)); return null; }
             String pu = jo.optString("playurl", "").trim();
             if (!pu.startsWith("http")) return null;
+            pu = applyRevoi(pu, jo);
             jlog("FRESH_PU " + ch[1] + " len=" + pu.length());
             return pu;
         } catch (Throwable t) { jlog("FRESH_ERR " + t); return null; }
@@ -218,7 +255,7 @@ public class Ysp extends Spider {
                 try {
                     int idx = -1;
                     try { idx = Integer.parseInt(path.substring(5)); } catch (Throwable ignore) {}
-                    String[] md = m3u8AndDir(idx, true);
+                    String[] md = m3u8AndDir(idx, false);
                     if (md != null) {
                         StringBuilder out = new StringBuilder();
                         String[] lines = md[0].split("\n");
@@ -280,11 +317,13 @@ public class Ysp extends Spider {
     private static void installCrashHandler() { jlog("CRASH_HANDLER_SKIP"); }
 
     private static final String LIVEINFO =
-        "https://liveinfo.ysp.cctv.cn/?spacode=7&app_version=305060&spwm=2&hevclv=26&platform=4330303&sdtfrom=v5028"
-        + "&stream=3&sphttps=0&spdynamicrange=1&refer_pageId=none&spdemuxer=14"
-        + "&spvcode=MSgzMDoyMTYwLDYwOjE0NDAsOTA6MTA4MCwxMjA6MTA4MHwzMDoyMTYwLDYwOjE0NDAsOTA6MTA4MCwxMjA6MTA4MCk7MigzMDoyMTYwLDYwOjE0NDAsOTA6MTA4MHwzMDoxMDgwLDYwOjEwODAsOTA6MTA4MCwxMjA6MTA4MCk="
-        + "&sphdrfps=60&defnsrc=3&appVer=V8.26.1034.0171&defn=fhd&encryptVer=4.2&spdrm=2&pageId=page_channel_510104"
-        + "&newnettype=1&spflvaudio=1&adjust=1&logintype=1&vip_status=0&spflv=1&uhd_flag=0&cmd=2&otype=json&caplv=1";
+        "https://liveinfo.ysp.cctv.cn/?spacode=23&app_version=305080&UPC=&platform=4330303&sdtfrom=v5028"
+        + "&manufacturer=Phicomm&stream=0&sphttps=0&spdynamicrange=1&refer_pageId=page_tv_channels"
+        + "&wxopenid=&UDN=uuid:d6a99ccb-d6dd-8e1d-0000-000049ba23c5_cctv"
+        + "&spvcode=MSgzMDoyMTYwLDYwOjIxNjAsOTA6MjE2MCwxMjA6MjE2MHwzMDoyMTYwLDYwOjIxNjAsOTA6MjE2MCwxMjA6MjE2MCk%3D%0A"
+        + "&spdemuxer=3&qq=&defnsrc=&appVer=V8.26.1034.0171&defn=fhd&encryptVer=4.2&spdrm=2"
+        + "&pageId=page_tv_500102&newnettype=1&modelName=p230&adjust=1&vip_status=0"
+        + "&modelNumber=v1&uhd_flag=0&cmd=2&otype=json";
 
     private static final String[][] CHANNELS = {
         {"央视","CCTV1","2024078201","600001859","22628854"},
@@ -376,14 +415,14 @@ public class Ysp extends Spider {
     private static String channelPlayurl(String[] ch, long tick, String guid, String est) {
         try {
             String cnlid=ch[2], pid=ch[3], prog=ch[4];
-            String ck = CKey.INSTANCE.generate(tick, cnlid);
+            String ck = CKey.INSTANCE.generate(tick, cnlid, CKey.INSTANCE.getDLNA_FLAGS());
             String url = LIVEINFO
                 + "&cnlid=" + cnlid + "&livepid=" + pid
                 + (prog.isEmpty() ? "" : "&program_id=" + prog)
                 + "&cKey=" + ck + "&fntick=" + tick
                 + "&guid=" + guid + "&estid=" + URLEncoder.encode(est, "UTF-8")
-                + "&flowid=" + cnlid + "_" + tick + "_4330303"
-                + "&randnum=" + Math.random();
+                + "&flowid=" + cnlid + tick + "_4330303"
+                + "&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
             String resp = NetBridge.get(url);
             int idx = resp.indexOf('|');
             String body = idx >= 0 ? resp.substring(idx + 1) : "";
@@ -396,6 +435,7 @@ public class Ysp extends Spider {
                 jlog("BAD_PU " + ch[1] + " len=" + pu.length() + " head=" + pu.substring(0, Math.min(30,pu.length())));
                 return null;
             }
+            pu = applyRevoi(pu, jo);
             jlog("OK_PU " + ch[1] + " " + pu.length());
             return pu;
         } catch (Throwable t) { return null; }
@@ -426,7 +466,8 @@ public class Ysp extends Spider {
             if (cached != null) return cached;
         } catch (Throwable ignore) {}
         try {
-            final long tick = System.currentTimeMillis() / 1000;
+            refreshServerTime();
+            final long tick = System.currentTimeMillis() / 1000 + serverOffsetSec;
             final String guid = CKey.INSTANCE.getGUID();
             final String est = CKey.INSTANCE.estId();
             final String[] results = new String[CHANNELS.length];
