@@ -25,9 +25,11 @@ Write-Host "=== 2. d8 合并 dex ==="
 Remove-Item -Recurse -Force build\finaldex -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path build\finaldex | Out-Null
 $yspClasses = Get-ChildItem "build\yclass\com\github\catvod\spider\Ysp*.class" | ForEach-Object { $_.FullName }
+# 不要打包 Spider.class：stub 仅用于 javac 编译期。若把 12 虚方法的 stub 编进 dex，
+# 在宿主 Spider 为 15 虚方法的版本上 ART 会抛 IncompatibleClassChangeError
+# (hazardous class change, virtual method count off: 12 vs 15)。运行期直接用宿主的 Spider。
 & $D8 --output build\finaldex\ `
   "prebuilt\classes3.dex" `
-  "build\yclass\com\github\catvod\crawler\Spider.class" `
   "build\yclass\com\ysp\svc\NetBridge.class" `
   $yspClasses
 if ($LASTEXITCODE -ne 0) { throw "d8 失败" }

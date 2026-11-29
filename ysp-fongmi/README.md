@@ -65,6 +65,13 @@ export NDK_PATH=/path/to/android-ndk
 - 双 ABI so（arm64-v8a + armeabi-v7a）**全部原样保留**，未做任何删减。
 - 效果：`classes.dex` 9.19 MB → 1.63 MB，jar 11.77 MB → 4.22 MB（约 -64%），功能链与 JNI 目标类已逐一核对齐全。
 
+## 兼容老手机的 Spider 修复（2026-11-29）
+
+`build.sh` / `build.ps1` 里 d8 不再打包 `Spider.class`（stub 只用于 javac 编译期）。
+- 背景：老手机（如华为 EVA-AL00 / com.oktv.box）上 ART 报 `IncompatibleClassChangeError: Structural change of com.github.catvod.crawler.Spider is hazardous ... Virtual method count off: 12 vs 15`。jar 自带的 12 虚方法 stub Spider 与宿主 15 虚方法 Spider 结构冲突，导致 Ysp 类初始化被拒、直播拿不到播放地址。
+- 修复后 jar 内不含 Spider 定义，Ysp 仍 `extends com.github.catvod.crawler.Spider`，运行期直接链接宿主那份，彻底消除结构冲突。
+- Ysp 源码里无 `invoke-super` 到 Spider，无需宿主额外方法。双 ABI so 不变。
+
 ## 全频道实时代理（解决长播卡死）
 
 CDN 分片 URL 带 token，播放 5-10 分钟后过期返回 404 → 播放器报 `Bad HTTP Status` 卡死。本版所有频道统一走本地代理 `http://127.0.0.1:18089/live/<idx>`：

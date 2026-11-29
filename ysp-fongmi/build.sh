@@ -19,9 +19,11 @@ javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR:stubs" -d build/ycla
 
 echo "=== 2. d8 合并 dex（预编译的 cKey/BssIdentity dex + 本次 Java） ==="
 rm -rf build/finaldex && mkdir -p build/finaldex
+# 注意：不要打包 Spider.class。stub 仅用于 javac 编译期；若把 12 虚方法的 stub
+# 编进 dex，在宿主 Spider 为 15 虚方法的版本上 ART 会抛 IncompatibleClassChangeError
+# (hazardous class change, virtual method count off: 12 vs 15)。运行期直接用宿主的 Spider。
 "$D8" --output build/finaldex/ \
   prebuilt/classes3.dex \
-  build/yclass/com/github/catvod/crawler/Spider.class \
   build/yclass/com/ysp/svc/NetBridge.class \
   build/yclass/com/github/catvod/spider/Ysp*.class
 
