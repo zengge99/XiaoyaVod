@@ -36,6 +36,7 @@ public class Ysp extends Spider {
     private static final String CACHE_FILE = "/sdcard/Android/data/com.fongmi.android.tv/files/ysp_live_cache_v3.txt";
     private static final long CACHE_TTL = 240000;
     private static volatile long serverOffsetSec = 0;
+    private static volatile long lastServerFetchMs = 0;
     private static final String[] ENC_CNLID = {"2027248701","2027248801","2027248901","2027249001","2027249401","2029810301"};
 
     private static boolean isEncrypted(String cnlid) {
@@ -140,7 +141,10 @@ public class Ysp extends Spider {
 
     private static void refreshServerTime() {
         try {
-            long local = System.currentTimeMillis() / 1000;
+            long nowMs = System.currentTimeMillis();
+            if (lastServerFetchMs > 0 && nowMs - lastServerFetchMs < 300000) return;
+            lastServerFetchMs = nowMs;
+            long local = nowMs / 1000;
             String u = "https://playvv.ysp.cctv.cn/checktime?otype=ojson&guid=" + CKey.INSTANCE.getGUID()
                 + "&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
             String resp = NetBridge.get(u);
@@ -176,16 +180,16 @@ public class Ysp extends Spider {
     private static String freshPlayurl(int idx) {
         try {
             if (idx < 0 || idx >= CHANNELS.length) return null;
+            refreshServerTime();
             String[] ch = CHANNELS[idx];
             long tick = System.currentTimeMillis() / 1000 + serverOffsetSec;
             String ck = CKey.INSTANCE.generate(tick, ch[2], CKey.INSTANCE.getDLNA_FLAGS());
             String url = LIVEINFO
                 + "&cnlid=" + ch[2] + "&livepid=" + ch[3]
-                + (ch[4].isEmpty() ? "" : "&program_id=" + ch[4])
                 + "&cKey=" + ck + "&fntick=" + tick
                 + "&guid=" + CKey.INSTANCE.getGUID()
                 + "&estid=" + URLEncoder.encode(CKey.INSTANCE.estId(), "UTF-8")
-                + "&flowid=" + ch[2] + tick + "_4330303&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
+                + "&flowid=" + java.util.UUID.randomUUID() + System.nanoTime() + "_4330303&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
             String resp = NetBridge.get(url);
             int bar = resp.indexOf('|');
             String body = bar >= 0 ? resp.substring(bar + 1) : resp;
@@ -418,10 +422,9 @@ public class Ysp extends Spider {
             String ck = CKey.INSTANCE.generate(tick, cnlid, CKey.INSTANCE.getDLNA_FLAGS());
             String url = LIVEINFO
                 + "&cnlid=" + cnlid + "&livepid=" + pid
-                + (prog.isEmpty() ? "" : "&program_id=" + prog)
                 + "&cKey=" + ck + "&fntick=" + tick
                 + "&guid=" + guid + "&estid=" + URLEncoder.encode(est, "UTF-8")
-                + "&flowid=" + cnlid + tick + "_4330303"
+                + "&flowid=" + java.util.UUID.randomUUID() + System.nanoTime() + "_4330303"
                 + "&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
             String resp = NetBridge.get(url);
             int idx = resp.indexOf('|');
