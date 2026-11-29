@@ -55,7 +55,15 @@ export NDK_PATH=/path/to/android-ndk
 ./build.sh                    # 重建 ysp_spider.jar
 ```
 
-产物 md5 应与已验证包一致：`1c700cd3c662a66cf193c4f8c03a9951`（51 频道 SM4 解密 + 启动优化版，央视/卫视分组）。
+产物 md5 应以仓库内 `ysp_spider.jar.md5` 为准（51 频道 SM4 解密 + 启动优化 + dex 瘦身版，央视/卫视分组）。
+
+## dex 瘦身（2026-11-29）
+
+`prebuilt/classes3.dex` 已从破解版央视频 APK 原样带进来的整包 dex（9.28 MB / 7518 类）裁剪为**仅保留插件实际可达链**的 1.61 MB / 687 类版本。
+- 裁剪方法：baksmali 全量反编译 → 从 Ysp/NetBridge/CKey/BssIdentity/CKeyFacade/CKeyGuard/CctvDrmSegmentDecryptor/Sm4Cbc + so 反射目标（comm/AESUtil、ChallengeUtil、RSASignature）出发做传递闭包 → 删除不可达类 → smali assemble。
+- 砍掉的 6831 类全部是宿主 APK 的依赖树：androidx/media3、com/google/common(Guava)、kotlinx-coroutines、coil、okhttp3 等，插件运行路径完全不触及。
+- 双 ABI so（arm64-v8a + armeabi-v7a）**全部原样保留**，未做任何删减。
+- 效果：`classes.dex` 9.19 MB → 1.63 MB，jar 11.77 MB → 4.22 MB（约 -64%），功能链与 JNI 目标类已逐一核对齐全。
 
 ## 全频道实时代理（解决长播卡死）
 
