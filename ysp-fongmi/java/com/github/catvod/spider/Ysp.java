@@ -164,15 +164,9 @@ public class Ysp extends Spider {
             if (code.isEmpty()) return pu;
             String rv = CKey.INSTANCE.revoi(code);
             if (rv == null || rv.length() < 32) { jlog("REVOI short len=" + (rv == null ? -1 : rv.length())); return pu; }
-            int q = pu.indexOf('?');
-            String path = q >= 0 ? pu.substring(0, q) : pu;
-            String query = q >= 0 ? pu.substring(q) : "";
-            int slash = path.lastIndexOf('/');
-            String name = path.substring(slash + 1);
-            int dot = name.lastIndexOf(".m3u8");
-            if (dot > 0 && !name.contains("_dlna")) name = name.substring(0, dot) + "_dlna" + name.substring(dot);
-            String out = path.substring(0, slash + 1) + name + query + "&revoi=" + rv + "&encrypt=0";
-            jlog("REVOI ok len=" + rv.length() + " dlna=" + name.contains("_dlna"));
+            String sep = pu.indexOf('?') >= 0 ? "&" : "?";
+            String out = pu + sep + "revoi=" + rv + "&encrypt=0";
+            jlog("REVOI ok len=" + rv.length() + " dlna=" + pu.contains("_dlna"));
             return out;
         } catch (Throwable t) { jlog("REVOI_ERR " + t); return pu; }
     }
@@ -246,10 +240,11 @@ public class Ysp extends Spider {
                             if (md != null) { realTs = md[1] + tsName; raw = fetchUrlBytes(realTs); }
                         }
                         if (raw != null) {
-                            boolean sup = CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(tsName);
-                            byte[] dec = CctvDrmSegmentDecryptor.INSTANCE.decrypt(raw, tsName);
+                            boolean plain = tsName.contains("_dlna") || (md != null && md[2] != null && md[2].contains("encrypt=0"));
+                            boolean sup = !plain && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(tsName);
+                            byte[] dec = sup ? CctvDrmSegmentDecryptor.INSTANCE.decrypt(raw, tsName) : null;
                             if (sup && dec != null) body = dec; else body = raw;
-                            jlog("TS " + idx + " " + tsName + " sup=" + sup + " n=" + body.length);
+                            jlog("TS " + idx + " " + tsName + " plain=" + plain + " sup=" + sup + " n=" + body.length);
                         } else body = new byte[0];
                     } else body = new byte[0];
                 } catch (Throwable t) { jlog("TSERR=" + t); body = new byte[0]; }
