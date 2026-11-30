@@ -30,11 +30,14 @@ import java.util.concurrent.Future;
 
 public class Ysp extends Spider {
     private Context ctx;
-    private static final int PROXY_PORT = 18089;
+    private static final int PREFERRED_PORT = 18089;
+    private static final int PORT_TRIES = 20;
+    private static volatile int proxyPort = 0;
+    private static volatile ServerSocket proxyServer = null;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
-    private static final String CACHE_FILE = "/sdcard/Android/data/com.fongmi.android.tv/files/ysp_live_cache_v3.txt";
-    private static final long CACHE_TTL = 240000;
+    private static final String SO_VER = "20261130a";
+    private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
     private static volatile long lastServerFetchMs = 0;
     private static final String[] ENC_CNLID = {"2027248701","2027248801","2027248901","2027249001","2027249401","2029810301"};
@@ -55,64 +58,39 @@ public class Ysp extends Spider {
         } catch (Throwable t) { return null; }
     }
 
-    private static String readCache() {
-        try {
-            File f = new File(CACHE_FILE);
-            if (!f.exists()) return null;
-            String all = readFile(f);
-            if (all == null) return null;
-            String mark = "\n---M3U---\n";
-            int sep = all.indexOf(mark);
-            if (sep < 0) return null;
-            String head = all.substring(0, sep);
-            String m3u = all.substring(sep + mark.length());
-            String[] hl = head.split("\n");
-            long ts = Long.parseLong(hl[0].trim());
-            if (System.currentTimeMillis() - ts > CACHE_TTL) return null;
-            for (int i = 1; i < hl.length; i++) {
-                int p = hl[i].indexOf('|');
-                if (p > 0) PROXY_MAP.put(hl[i].substring(0, p), hl[i].substring(p + 1));
-            }
-            ensureProxy();
-            jlog("LIVE cache hit age=" + (System.currentTimeMillis() - ts) + "ms");
-            return m3u;
-        } catch (Throwable t) { return null; }
-    }
-
-    private static void writeCache(String m3u) {
-        try {
-            StringBuilder sb = new StringBuilder(String.valueOf(System.currentTimeMillis()) + "\n");
-            for (Map.Entry<String, String> e : PROXY_MAP.entrySet())
-                sb.append(e.getKey()).append('|').append(e.getValue()).append('\n');
-            sb.append("---M3U---\n").append(m3u);
-            FileOutputStream o = new FileOutputStream(CACHE_FILE);
-            o.write(sb.toString().getBytes("UTF-8"));
-            o.close();
-        } catch (Throwable t) {}
-    }
-
     public static native void installCmdHook(String pkg);
 
     private static synchronized void ensureProxy() {
         if (proxyStarted) return;
+        InetAddress loop = null;
+        try { loop = InetAddress.getByName("127.0.0.1"); } catch (Throwable ignore) {}
+        ServerSocket srv = null;
+        for (int i = 0; i < PORT_TRIES && srv == null; i++) {
+            try { srv = new ServerSocket(PREFERRED_PORT + i, 8, loop); } catch (Throwable ignore) {}
+        }
+        if (srv == null) {
+            try { srv = new ServerSocket(0, 8, loop); }
+            catch (Throwable t) { jlog("PROXY_FAIL " + t); return; }
+        }
+        proxyServer = srv;
+        proxyPort = srv.getLocalPort();
         proxyStarted = true;
-        new Thread(new ProxyAccept(), "ysp-proxy").start();
-        jlog("PROXY_START " + PROXY_PORT);
+        jlog("PROXY_START " + proxyPort);
+        new Thread(new ProxyAccept(srv), "ysp-proxy").start();
     }
 
     private static class ProxyAccept implements Runnable {
+        private final ServerSocket srv;
+        ProxyAccept(ServerSocket s) { this.srv = s; }
         public void run() {
-            try {
-                ServerSocket srv = new ServerSocket(PROXY_PORT);
-                while (true) {
-                    try {
-                        Socket c = srv.accept();
-                        Thread t = new Thread(new ClientHandler(c), "ysp-proxy-h");
-                        t.setDaemon(true);
-                        t.start();
-                    } catch (Throwable ignore) {}
-                }
-            } catch (Throwable t) { jlog("PROXY_FAIL " + t); }
+            while (true) {
+                try {
+                    Socket c = srv.accept();
+                    Thread t = new Thread(new ClientHandler(c), "ysp-proxy-h");
+                    t.setDaemon(true);
+                    t.start();
+                } catch (Throwable ignore) {}
+            }
         }
     }
 
@@ -264,7 +242,7 @@ public class Ysp extends Spider {
                             if (!ln.startsWith("#") && ln.length() > 0 && !ln.startsWith("http")) ln = md[1] + ln;
                             if (!ln.startsWith("#") && ln.startsWith("http")) {
                                 String nm = ln.substring(ln.lastIndexOf('/') + 1);
-                                ln = "http://127.0.0.1:" + PROXY_PORT + "/ts/" + idx + "/" + nm;
+                                ln = "http://127.0.0.1:" + proxyPort + "/ts/" + idx + "/" + nm;
                             }
                             out.append(ln).append("\n");
                         }
@@ -291,7 +269,7 @@ public class Ysp extends Spider {
 
     private static String proxyUrl(int idx) {
         ensureProxy();
-        return "http://127.0.0.1:" + PROXY_PORT + "/live/" + idx;
+        return "http://127.0.0.1:" + proxyPort + "/live/" + idx;
     }
 
     private static void jlog(String s) {
@@ -378,21 +356,45 @@ public class Ysp extends Spider {
         {"卫视","国学频道","2029360403","600213139",""}
     };
 
+    private static synchronized String soTag() {
+        if (soTag == null) soTag = Integer.toHexString(System.identityHashCode(Ysp.class.getClassLoader()));
+        return soTag;
+    }
+
+    private static void cleanupOldSo(File dir) {
+        try {
+            long cut = System.currentTimeMillis() - 7L * 24 * 3600 * 1000;
+            File[] fs = dir.listFiles();
+            if (fs == null) return;
+            int n = 0;
+            for (int i = 0; i < fs.length; i++) {
+                String nm = fs[i].getName();
+                if (nm.startsWith("lib") && nm.contains(".so.") && fs[i].lastModified() < cut) {
+                    if (fs[i].delete()) n++;
+                }
+            }
+            if (n > 0) jlog("SO_CLEAN removed=" + n);
+        } catch (Throwable ignore) {}
+    }
+
     private void loadSo(Context context, String name) throws Exception {
         File dir = new File(context.getCacheDir(), "jar");
         if (!dir.exists()) dir.mkdirs();
-        File out = new File(dir, "lib" + name + ".so");
+        cleanupOldSo(dir);
+        File out = new File(dir, "lib" + name + ".so." + SO_VER + "." + soTag());
         if (!out.exists()) {
             String abi = System.getProperty("os.arch");
             String abiDir = (abi != null && abi.contains("64")) ? "arm64-v8a" : "armeabi-v7a";
             String res = "lib/" + abiDir + "/lib" + name + ".so";
             java.io.InputStream is = getClass().getClassLoader().getResourceAsStream(res);
             if (is == null) throw new RuntimeException("so not found: " + res);
-            java.io.FileOutputStream os = new java.io.FileOutputStream(out);
+            File tmp = new File(dir, out.getName() + ".tmp");
+            java.io.FileOutputStream os = new java.io.FileOutputStream(tmp);
             byte[] buf = new byte[8192];
             int n;
             while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
             os.close(); is.close();
+            if (!tmp.renameTo(out)) { tmp.delete(); throw new RuntimeException("rename failed: " + out); }
         }
         System.load(out.getAbsolutePath());
     }
@@ -400,104 +402,26 @@ public class Ysp extends Spider {
     @Override
     public void init(Context context) throws Exception {
         ctx = context;
-        jlog("INIT pkg=" + context.getPackageName() + " arch=" + System.getProperty("os.arch"));
+        jlog("INIT pkg=" + context.getPackageName() + " arch=" + System.getProperty("os.arch") + " soTag=" + soTag());
         installCrashHandler();
         try { loadSo(context, "cmdhook"); } catch (Throwable t) { jlog("HOOK_SO_FAIL " + t); }
-        try { loadSo(context, "stdc++"); } catch (Throwable ignore) {}
+        try { loadSo(context, "stdc++"); } catch (Throwable t) { jlog("STDC_SO_FAIL " + t); }
         try { loadSo(context, "ckeygenerator"); } catch (Throwable t) { jlog("CK_SO_FAIL " + t); }
         try { loadSo(context, "ckguard"); } catch (Throwable t) { jlog("GUARD_SO_FAIL " + t); }
         try { installCmdHook(context.getPackageName()); } catch (Throwable t) { jlog("HOOK_FAIL " + t); }
-        CKey.INSTANCE.init(context);
+        try { CKey.INSTANCE.init(context); } catch (Throwable t) { jlog("CK_INIT_ERR " + t); }
         jlog("CK_INIT_DONE");
-    }
-
-    private static String channelPlayurl(String[] ch, long tick, String guid, String est) {
-        try {
-            String cnlid=ch[2], pid=ch[3], prog=ch[4];
-            String ck = CKey.INSTANCE.generate(tick, cnlid, CKey.INSTANCE.getDLNA_FLAGS());
-            String url = LIVEINFO
-                + "&cnlid=" + cnlid + "&livepid=" + pid
-                + "&cKey=" + ck + "&fntick=" + tick
-                + "&guid=" + guid + "&estid=" + URLEncoder.encode(est, "UTF-8")
-                + "&flowid=" + java.util.UUID.randomUUID() + System.nanoTime() + "_4330303"
-                + "&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
-            String resp = NetBridge.get(url);
-            int idx = resp.indexOf('|');
-            String body = idx >= 0 ? resp.substring(idx + 1) : "";
-            JSONObject jo = new JSONObject(body);
-            int iret = jo.optInt("iretcode", -1);
-            if (iret != 0) { jlog("IRET " + ch[1] + "=" + iret + " body=" + body.substring(0, Math.min(80,body.length()))); return null; }
-            String pu = jo.optString("playurl", "");
-            pu = pu.trim();
-            if (!pu.startsWith("http://") && !pu.startsWith("https://")) {
-                jlog("BAD_PU " + ch[1] + " len=" + pu.length() + " head=" + pu.substring(0, Math.min(30,pu.length())));
-                return null;
-            }
-            pu = applyRevoi(pu, jo);
-            jlog("OK_PU " + ch[1] + " " + pu.length());
-            return pu;
-        } catch (Throwable t) { return null; }
-    }
-
-    private static class ChannelTask implements Callable<String> {
-        private final int idx;
-        private final long tick;
-        private final String guid;
-        private final String est;
-        ChannelTask(int idx, long tick, String guid, String est) {
-            this.idx = idx; this.tick = tick; this.guid = guid; this.est = est;
-        }
-        @Override
-        public String call() {
-            try {
-                String pu = channelPlayurl(CHANNELS[idx], tick, guid, est);
-                if (pu == null) return null;
-                return proxyUrl(idx);
-            } catch (Throwable t) { return null; }
-        }
     }
 
     @Override
     public String liveContent(String url) throws Exception {
-        try {
-            String cached = readCache();
-            if (cached != null) return cached;
-        } catch (Throwable ignore) {}
-        try {
-            refreshServerTime();
-            final long tick = System.currentTimeMillis() / 1000 + serverOffsetSec;
-            final String guid = CKey.INSTANCE.getGUID();
-            final String est = CKey.INSTANCE.estId();
-            final String[] results = new String[CHANNELS.length];
-            ExecutorService pool = Executors.newFixedThreadPool(12);
-            List<Future> futures = new ArrayList<Future>();
-            jlog("LIVE start channels=" + CHANNELS.length + " tick=" + tick);
-            for (int i = 0; i < CHANNELS.length; i++) {
-                final int idx = i;
-                futures.add(pool.submit(new ChannelTask(idx, tick, guid, est)));
-            }
-            for (int i = 0; i < futures.size(); i++) {
-                try { results[i] = (String) futures.get(i).get(); } catch (Throwable t) { results[i] = null; }
-            }
-            pool.shutdown();
-            StringBuilder sb = new StringBuilder("#EXTM3U\n");
-            int ok = 0;
-            for (int i = 0; i < CHANNELS.length; i++) {
-                String pu = results[i];
-                if (pu != null) {
-                    sb.append("#EXTINF:-1 group-title=\"").append(CHANNELS[i][0]).append("\",").append(CHANNELS[i][1]).append("\n").append(pu).append("\n");
-                    ok++;
-                }
-            }
-            jlog("LIVE channels ok=" + ok + "/" + CHANNELS.length);
-            String m3u = sb.toString();
-            writeCache(m3u);
-            return m3u;
-        } catch (Throwable t) {
-            java.io.StringWriter sw = new java.io.StringWriter();
-            t.printStackTrace(new java.io.PrintWriter(sw));
-            jlog("LIVE_FAIL " + sw.toString());
-            return "#EXTM3U\n";
+        ensureProxy();
+        StringBuilder sb = new StringBuilder("#EXTM3U\n");
+        for (int i = 0; i < CHANNELS.length; i++) {
+            sb.append("#EXTINF:-1 group-title=\"").append(CHANNELS[i][0]).append("\",")
+              .append(CHANNELS[i][1]).append("\n").append(proxyUrl(i)).append("\n");
         }
+        jlog("LIVE list n=" + CHANNELS.length + " port=" + proxyPort);
+        return sb.toString();
     }
 }

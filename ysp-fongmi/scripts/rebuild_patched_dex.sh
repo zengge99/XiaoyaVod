@@ -15,15 +15,11 @@ echo "  5) ./build.sh 重建 jar"
 if [ $# -eq 2 ]; then
   SRC_DEX="$1"; OUT_DEX="$2"
   BAKSMALI="${BAKSMALI:-/root/work/XiaoyaVod/jar/3rd/baksmali-2.5.2.jar}"
-  APKTOOL="${APKTOOL:-/tmp/apktool.jar}"
+  SMALI="${SMALI:-/root/work/XiaoyaVod/jar/3rd/smali-2.5.2.jar}"
   TMP=$(mktemp -d)
   java -jar "$BAKSMALI" d "$SRC_DEX" -o "$TMP/smali"
-  cp "$ROOT/smali/com/ysp/tv/ckey/BssIdentity.smali" "$TMP/smali/com/ysp/tv/ckey/BssIdentity.smali"
-  mkdir -p "$TMP/apk/smali"
-  cp -r "$TMP/smali"/* "$TMP/apk/smali/"
-  printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.patch"><application/></manifest>' > "$TMP/apk/AndroidManifest.xml"
-  java -jar "$APKTOOL" b "$TMP/apk" -o "$TMP/out.apk" >/dev/null
-  cp "$TMP/build/apk/classes.dex" "$OUT_DEX"
+  cp -r "$ROOT/smali/"* "$TMP/smali/"
+  java -jar "$SMALI" a "$TMP/smali" -o "$OUT_DEX"
   echo "rebuilt: $OUT_DEX"
   rm -rf "$TMP"
 fi

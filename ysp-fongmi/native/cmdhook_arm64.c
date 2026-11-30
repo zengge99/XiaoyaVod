@@ -104,20 +104,22 @@ size_t my_fread(void *ptr, size_t size, size_t nmemb, void *stream) {
     return r;
 }
 
-static void* find_base(const char *name) {
+static int find_bases(const char *name, void **out, int max) {
     FILE *f = fopen("/proc/self/maps", "r");
     char line[512];
-    if (!f) return NULL;
+    int n = 0, i;
+    if (!f) return 0;
     while (fgets(line, sizeof(line), f)) {
         if (strstr(line, name) && strstr(line, "r-xp")) {
             unsigned long start = 0;
+            int dup = 0;
             sscanf(line, "%lx-", &start);
-            fclose(f);
-            return (void*)start;
+            for (i = 0; i < n; i++) if (out[i] == (void*)start) { dup = 1; break; }
+            if (!dup && n < max) out[n++] = (void*)start;
         }
     }
     fclose(f);
-    return NULL;
+    return n;
 }
 
 static void hook_got(void *base, unsigned long off, void *repl) {
@@ -151,17 +153,20 @@ JNIEXPORT void JNICALL Java_com_github_catvod_spider_Ysp_installCmdHook(JNIEnv *
     real_read = (read_fn)dlsym(RTLD_DEFAULT, "read");
     real_fread = (fread_fn)dlsym(RTLD_DEFAULT, "fread");
     if (!real_read || !real_fread) { flog("NO_SYMS\n"); return; }
-    void *b1 = find_base("libckeygenerator.so");
-    void *b2 = find_base("libckguard.so");
-    flog("BASES ck=%p guard=%p\n", b1, b2);
-    if (b1) {
-        hook_got(b1, 0x5ba10, (void*)my_fread);
-        hook_got(b1, 0x5ba38, (void*)my_read);
+    void *ckb[16], *gdb[16];
+    int nck, ngd, i;
+    nck = find_bases("libckeygenerator.so", ckb, 16);
+    ngd = find_bases("libckguard.so", gdb, 16);
+    flog("CK_BASES n=%d\n", nck);
+    flog("GUARD_BASES n=%d\n", ngd);
+    for (i = 0; i < nck; i++) {
+        hook_got(ckb[i], 0x5ba10, (void*)my_fread);
+        hook_got(ckb[i], 0x5ba38, (void*)my_read);
     }
-    if (b2) {
-        hook_got(b2, 0x150f28, (void*)my_fread);
-        hook_got(b2, 0x151068, (void*)my_read);
+    for (i = 0; i < ngd; i++) {
+        hook_got(gdb[i], 0x150f28, (void*)my_fread);
+        hook_got(gdb[i], 0x151068, (void*)my_read);
     }
-    flog("ALL_GOT_HOOKED\n");
-    LOGI("ALL_GOT_HOOKED");
+    flog("ALL_GOT_HOOKED ck=%d guard=%d\n", nck, ngd);
+    LOGI("ALL_GOT_HOOKED ck=%d guard=%d", nck, ngd);
 }
