@@ -42,6 +42,13 @@ public class Ysp extends Spider {
     private static volatile long lastServerFetchMs = 0;
     private static final String[] ENC_CNLID = {"2027248701","2027248801","2027248901","2027249001","2027249401","2029810301"};
 
+    // ===== 时移/回放（playbacktime + 滚动窗口） =====
+    private static final int SEEK_LAG_SEC = 20;
+    private static final int SEEK_WINDOW_SEGS = 40;
+    private static final int SEEK_PLAYLIST_SEGS = 10;
+    private static final long SEEK_REFETCH_MS = 1200;
+    private static final Map<String, SeekState> SEEK_MAP = new ConcurrentHashMap<String, SeekState>();
+
     private static boolean isEncrypted(String cnlid) {
         for (int i = 0; i < ENC_CNLID.length; i++) if (ENC_CNLID[i].equals(cnlid)) return true;
         return false;
@@ -149,7 +156,9 @@ public class Ysp extends Spider {
         } catch (Throwable t) { jlog("REVOI_ERR " + t); return pu; }
     }
 
-    private static String freshPlayurl(int idx) {
+    private static String freshPlayurl(int idx) { return freshPlayurl(idx, 0L); }
+
+    private static String freshPlayurl(int idx, long playbacktime) {
         try {
             if (idx < 0 || idx >= CHANNELS.length) return null;
             refreshServerTime();
@@ -161,18 +170,193 @@ public class Ysp extends Spider {
                 + "&cKey=" + ck + "&fntick=" + tick
                 + "&guid=" + CKey.INSTANCE.getGUID()
                 + "&estid=" + URLEncoder.encode(CKey.INSTANCE.estId(), "UTF-8")
+                + (playbacktime > 0 ? "&playbacktime=" + playbacktime : "")
                 + "&flowid=" + java.util.UUID.randomUUID() + System.nanoTime() + "_4330303&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
             String resp = NetBridge.get(url);
             int bar = resp.indexOf('|');
             String body = bar >= 0 ? resp.substring(bar + 1) : resp;
             JSONObject jo = new JSONObject(body);
-            if (jo.optInt("iretcode", -1) != 0) { jlog("FRESH_IRET " + ch[1] + " " + jo.optInt("iretcode",-1)); return null; }
+            if (jo.optInt("iretcode", -1) != 0) { jlog("FRESH_IRET " + ch[1] + " pb=" + playbacktime + " " + jo.optInt("iretcode",-1) + " " + jo.optString("errinfo","")); return null; }
             String pu = jo.optString("playurl", "").trim();
             if (!pu.startsWith("http")) return null;
             pu = applyRevoi(pu, jo);
-            jlog("FRESH_PU " + ch[1] + " len=" + pu.length());
+            String host = "";
+            try { host = new java.net.URL(pu).getHost(); } catch (Throwable ignore) {}
+            jlog("FRESH_PU " + ch[1] + " pb=" + playbacktime + " host=" + host + " len=" + pu.length());
             return pu;
         } catch (Throwable t) { jlog("FRESH_ERR " + t); return null; }
+    }
+
+    private static byte[] fetchUrlBytesRetry(String u, int tries) {
+        for (int i = 0; i < tries; i++) {
+            byte[] b = fetchUrlBytes(u);
+            if (b != null && b.length > 0) return b;
+            try { Thread.sleep(250); } catch (Throwable ignore) {}
+        }
+        return null;
+    }
+
+    private static String resolveUrl(String base, String rel) {
+        try { return new java.net.URI(base).resolve(rel).toString(); } catch (Throwable t) { return rel; }
+    }
+
+    private static java.util.List<String[]> parsePlaylist(String text, String base) {
+        java.util.List<String[]> out = new java.util.ArrayList<String[]>();
+        double dur = 6.0;
+        String pdt = "";
+        String[] lines = text.split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            String ln = lines[i].trim();
+            if (ln.startsWith("#EXTINF:")) {
+                try { dur = Double.parseDouble(ln.substring(8).split(",")[0].trim()); } catch (Throwable t) { dur = 6.0; }
+            } else if (ln.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) {
+                pdt = ln.substring(25);
+            } else if (ln.length() > 0 && !ln.startsWith("#")) {
+                out.add(new String[]{pdt, String.valueOf(dur), resolveUrl(base, ln)});
+                pdt = "";
+            }
+        }
+        return out;
+    }
+
+    private static String b64url(byte[] b) {
+        return android.util.Base64.encodeToString(b, android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+    }
+
+    private static String b64url(String s) {
+        return b64url(s.getBytes(java.nio.charset.Charset.forName("UTF-8")));
+    }
+
+    private static String unb64url(String s) {
+        int pad = (4 - s.length() % 4) % 4;
+        StringBuilder sb = new StringBuilder(s);
+        for (int i = 0; i < pad; i++) sb.append('=');
+        byte[] b = android.util.Base64.decode(sb.toString(), android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
+        return new String(b, java.nio.charset.Charset.forName("UTF-8"));
+    }
+
+    private static String queryParam(String q, String name) {
+        if (q == null || q.length() == 0) return null;
+        String[] parts = q.split("&");
+        for (int i = 0; i < parts.length; i++) {
+            int eq = parts[i].indexOf('=');
+            if (eq > 0 && parts[i].substring(0, eq).equals(name)) return parts[i].substring(eq + 1);
+        }
+        return null;
+    }
+
+    private static String[] fetchSeekPlaylist(int idx, long pb) {
+        String pu = freshPlayurl(idx, pb);
+        if (pu == null) return null;
+        byte[] b = fetchUrlBytesRetry(pu, 2);
+        if (b == null) { pu = freshPlayurl(idx, pb); if (pu == null) return null; b = fetchUrlBytesRetry(pu, 2); }
+        if (b == null) return null;
+        String txt = new String(b, java.nio.charset.Charset.forName("UTF-8"));
+        if (txt.indexOf("#EXTM3U") < 0) return null;
+        boolean drm = txt.contains("#EXT-X-KEY:METHOD=SM4");
+        jlog("RAWPL " + CHANNELS[idx][1] + " pb=" + pb + " drm=" + drm + " key=" + txt.contains("#EXT-X-KEY") + " map=" + txt.contains("#EXT-X-MAP"));
+        if (txt.indexOf("#EXT-X-STREAM-INF") >= 0) {
+            String[] lines = txt.split("\n");
+            String sub = null;
+            for (int i = 0; i < lines.length && sub == null; i++) {
+                if (lines[i].trim().startsWith("#EXT-X-STREAM-INF")) {
+                    for (int j = i + 1; j < lines.length; j++) {
+                        String s = lines[j].trim();
+                        if (s.length() > 0 && !s.startsWith("#")) { sub = resolveUrl(pu, s); break; }
+                    }
+                }
+            }
+            if (sub == null) return null;
+            byte[] b2 = fetchUrlBytesRetry(sub, 2);
+            if (b2 == null) return null;
+            txt = new String(b2, java.nio.charset.Charset.forName("UTF-8"));
+            pu = sub;
+        }
+        return new String[]{txt, pu, drm ? "1" : "0"};
+    }
+
+    private static String seekPlaylist(int idx, String key, long startPb) {
+        if (idx < 0 || idx >= CHANNELS.length) return null;
+        refreshServerTime();
+        SeekState st = SEEK_MAP.get(key);
+        if (st == null) {
+            st = new SeekState(startPb);
+            SEEK_MAP.put(key, st);
+            while (SEEK_MAP.size() > 8) {
+                java.util.Iterator<String> it = SEEK_MAP.keySet().iterator();
+                if (!it.hasNext()) break;
+                it.next();
+                it.remove();
+            }
+        }
+        long nowMs = System.currentTimeMillis();
+        if (st.segs.isEmpty() || nowMs - st.lastFetchMs >= SEEK_REFETCH_MS) {
+            st.lastFetchMs = nowMs;
+            long elapsed = (nowMs - st.startedMs) / 1000;
+            long pb = startPb + elapsed;
+            long edge = nowMs / 1000 + serverOffsetSec - SEEK_LAG_SEC;
+            if (pb > edge) pb = edge;
+            String[] got = fetchSeekPlaylist(idx, pb);
+            if (got != null) {
+                st.drm = "1".equals(got[2]);
+                java.util.List<String[]> segs = parsePlaylist(got[0], got[1]);
+                synchronized (st) {
+                    for (int i = 0; i < segs.size(); i++) {
+                        String[] s = segs.get(i);
+                        String k = (s[0] != null && s[0].length() > 0) ? ("pdt:" + s[0]) : ("u:" + s[2]);
+                        if (!st.segs.containsKey(k)) {
+                            st.seq++;
+                            st.segs.put(k, new String[]{String.valueOf(st.seq), s[1], s[0], s[2]});
+                        }
+                    }
+                    while (st.segs.size() > SEEK_WINDOW_SEGS) {
+                        java.util.Iterator<String> it = st.segs.keySet().iterator();
+                        if (it.hasNext()) { it.next(); it.remove(); }
+                    }
+                }
+            } else {
+                jlog("SEEK_EMPTY " + CHANNELS[idx][1] + " pb=" + pb);
+            }
+        }
+        synchronized (st) {
+            if (st.segs.isEmpty()) return null;
+            java.util.List<String[]> all = new java.util.ArrayList<String[]>(st.segs.values());
+            int from = Math.max(0, all.size() - SEEK_PLAYLIST_SEGS);
+            double target = 4.0;
+            for (int i = from; i < all.size(); i++) {
+                try { target = Math.max(target, Double.parseDouble(all.get(i)[1])); } catch (Throwable t) {}
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("#EXTM3U\n#EXT-X-VERSION:3\n");
+            sb.append("#EXT-X-TARGETDURATION:").append((long) Math.ceil(target)).append("\n");
+            sb.append("#EXT-X-MEDIA-SEQUENCE:").append(all.get(from)[0]).append("\n");
+            for (int i = from; i < all.size(); i++) {
+                String[] s = all.get(i);
+                if (s[2] != null && s[2].length() > 0) sb.append("#EXT-X-PROGRAM-DATE-TIME:").append(s[2]).append("\n");
+                sb.append("#EXTINF:").append(s[1]).append(",\n");
+                sb.append("http://127.0.0.1:").append(proxyPort).append("/abs/").append(idx).append("/").append(st.drm ? "1" : "0").append("/").append(b64url(s[3])).append("\n");
+            }
+            return sb.toString();
+        }
+    }
+
+    private static final class SeekState {
+        final long startPb;
+        final long startedMs;
+        long lastFetchMs = 0;
+        long seq = 0;
+        final java.util.LinkedHashMap<String, String[]> segs = new java.util.LinkedHashMap<String, String[]>();
+        boolean drm = false;
+        SeekState(long startPb) { this.startPb = startPb; this.startedMs = System.currentTimeMillis(); }
+    }
+
+    private static String replaySegName(int idx, String url) {
+        String sid = queryParam(url.indexOf('?') >= 0 ? url.substring(url.indexOf('?') + 1) : "", "sid");
+        String st = queryParam(url.indexOf('?') >= 0 ? url.substring(url.indexOf('?') + 1) : "", "starttime");
+        if (sid == null && idx >= 0 && idx < CHANNELS.length) sid = CHANNELS[idx][2];
+        if (sid == null || sid.length() < 8) return null;
+        if (st == null) st = String.valueOf(System.currentTimeMillis() / 1000);
+        return sid + "_dlna-" + st + ".ts";
     }
 
     private static String[] m3u8AndDir(int idx, boolean force) {
@@ -196,12 +380,39 @@ public class Ysp extends Spider {
             BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
             String req = br.readLine();
             if (req == null) { c.close(); return; }
-            String path = req.split(" ")[1];
-            if (path.startsWith("/")) path = path.substring(1);
-            int q = path.indexOf('?');
-            if (q >= 0) path = path.substring(0, q);
+            String target = req.split(" ")[1];
+            String query = "";
+            int qi = target.indexOf('?');
+            if (qi >= 0) { query = target.substring(qi + 1); target = target.substring(0, qi); }
+            String path = target.startsWith("/") ? target.substring(1) : target;
             byte[] body;
             String ctype = "application/vnd.apple.mpegurl";
+            if (path.startsWith("abs/")) {
+                String rest = path.substring(4);
+                int p1 = rest.indexOf('/');
+                int p2 = p1 >= 0 ? rest.indexOf('/', p1 + 1) : -1;
+                String au;
+                boolean drm = false;
+                int idx = -1;
+                if (p1 > 0 && p2 > p1) {
+                    try { idx = Integer.parseInt(rest.substring(0, p1)); } catch (Throwable ignore) {}
+                    drm = "1".equals(rest.substring(p1 + 1, p2));
+                    au = unb64url(rest.substring(p2 + 1));
+                } else au = unb64url(rest);
+                byte[] raw = fetchUrlBytesRetry(au, 3);
+                if (raw != null && drm) {
+                    String name = replaySegName(idx, au);
+                    boolean sup = name != null && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(name);
+                    if (sup) {
+                        byte[] dec = CctvDrmSegmentDecryptor.INSTANCE.decrypt(raw, name);
+                        boolean same = dec == null || dec == raw || (dec.length == raw.length && java.util.Arrays.equals(dec, raw));
+                        if (!same) raw = dec;
+                        jlog("ABS_DRM " + (idx >= 0 ? CHANNELS[idx][1] : "?") + " name=" + name + " applied=" + (!same) + " n=" + raw.length);
+                    } else jlog("ABS_DRM_UNSUP " + (idx >= 0 ? CHANNELS[idx][1] : "?") + " name=" + name);
+                }
+                if (raw == null) jlog("ABS_FAIL " + au.substring(0, Math.min(80, au.length())));
+                sendHttp(c, raw != null ? raw : new byte[0], "video/mp2t"); return;
+            }
             if (path.startsWith("ts/")) {
                 try {
                     String rest = path.substring(3);
@@ -232,6 +443,29 @@ public class Ysp extends Spider {
                 try {
                     int idx = -1;
                     try { idx = Integer.parseInt(path.substring(5)); } catch (Throwable ignore) {}
+                    long pb = 0L;
+                    String sk = null;
+                    String pbStr = queryParam(query, "pb");
+                    String backStr = queryParam(query, "back");
+                    if (pbStr != null) {
+                        try { pb = Long.parseLong(pbStr); } catch (Throwable ignore) {}
+                        if (pb > 0) sk = idx + ":pb:" + pb;
+                    } else if (backStr != null) {
+                        try {
+                            long back = Long.parseLong(backStr);
+                            if (back > 0) {
+                                refreshServerTime();
+                                pb = System.currentTimeMillis() / 1000 + serverOffsetSec - back;
+                                sk = idx + ":back:" + back;
+                            }
+                        } catch (Throwable ignore) {}
+                    }
+                    if (pb > 0 && sk != null) {
+                        String pl = seekPlaylist(idx, sk, pb);
+                        body = (pl != null ? pl : "#EXTM3U\n").getBytes("UTF-8");
+                        jlog("SEEK " + idx + " " + sk + " len=" + body.length);
+                        sendHttp(c, body, ctype); return;
+                    }
                     String[] md = m3u8AndDir(idx, false);
                     if (md != null) {
                         StringBuilder out = new StringBuilder();
@@ -418,8 +652,12 @@ public class Ysp extends Spider {
         ensureProxy();
         StringBuilder sb = new StringBuilder("#EXTM3U\n");
         for (int i = 0; i < CHANNELS.length; i++) {
-            sb.append("#EXTINF:-1 group-title=\"").append(CHANNELS[i][0]).append("\",")
-              .append(CHANNELS[i][1]).append("\n").append(proxyUrl(i)).append("\n");
+            sb.append("#EXTINF:-1 tvg-id=\"").append(CHANNELS[i][1])
+              .append("\" tvg-name=\"").append(CHANNELS[i][1])
+              .append("\" group-title=\"").append(CHANNELS[i][0])
+              .append("\" catchup=\"append\" catchup-source=\"?pb=${utc:}\"")
+              .append(",").append(CHANNELS[i][1]).append("\n");
+            sb.append(proxyUrl(i)).append("\n");
         }
         jlog("LIVE list n=" + CHANNELS.length + " port=" + proxyPort);
         return sb.toString();
