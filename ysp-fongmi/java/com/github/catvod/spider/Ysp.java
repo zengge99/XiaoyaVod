@@ -578,8 +578,7 @@ public class Ysp extends Spider {
 
     private static final Object SEG_LOCK = new Object();
     private static final java.util.Map<String, java.util.List<String[]>> SEG_CACHE = new java.util.HashMap<String, java.util.List<String[]>>();
-    private static final java.util.Map<String, long[]> SEG_STATE = new java.util.HashMap<String, long[]>();
-    private static final java.util.Map<String, java.util.LinkedHashMap<Long, String>> SEG_MEMO = new java.util.HashMap<String, java.util.LinkedHashMap<Long, String>>();
+    private static final java.util.Map<String, Long> SEG_LASTST = new java.util.HashMap<String, Long>();
     private static final java.util.Map<String, Object> SEG_LOCKS = new java.util.HashMap<String, Object>();
     private static final java.util.Map<String, String> SEEK_PU = new java.util.LinkedHashMap<String, String>(16, 0.75f, true) {
         protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 64; }
@@ -665,101 +664,33 @@ public class Ysp extends Spider {
         }
     }
 
-    private static java.util.LinkedHashMap<Long, String> memoOf(int idx) {
-        synchronized (SEG_LOCK) {
-            java.util.LinkedHashMap<Long, String> m = SEG_MEMO.get("m" + idx);
-            if (m == null) {
-                m = new java.util.LinkedHashMap<Long, String>(32, 0.75f, true) {
-                    protected boolean removeEldestEntry(java.util.Map.Entry<Long, String> e) { return size() > 64; }
-                };
-                SEG_MEMO.put("m" + idx, m);
-            }
-            return m;
-        }
-    }
-
-    private static long[] stateOf(int idx) {
-        synchronized (SEG_LOCK) {
-            long[] st = SEG_STATE.get("t" + idx);
-            if (st == null) { st = new long[]{0L, 0L}; SEG_STATE.put("t" + idx, st); }
-            return st;
-        }
-    }
-
-    private static double medianDur(java.util.List<String[]> segs) {
-        java.util.List<Double> ds = new java.util.ArrayList<Double>();
-        for (int i = 0; i < segs.size(); i++) {
-            try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) {}
-        }
-        if (ds.isEmpty()) return 5.28;
-        java.util.Collections.sort(ds);
-        return ds.get(ds.size() / 2).doubleValue();
-    }
-
-    private static int indexOfSt(java.util.List<String[]> segs, long st) {
-        for (int i = 0; i < segs.size(); i++) if (stOf(segs.get(i)) == st) return i;
-        return -1;
-    }
-
-    private static int firstAfter(java.util.List<String[]> segs, long st) {
-        for (int i = 0; i < segs.size(); i++) if (stOf(segs.get(i)) > st) return i;
-        return -1;
-    }
-
-    private static int bestBefore(java.util.List<String[]> segs, long t) {
+    private static String psegByTime(int idx, long t) {
+        String key = "s" + idx;
+        java.util.List<String[]> segs = segList(idx, t);
+        if (segs == null || segs.isEmpty()) return null;
+        long lastSt;
+        synchronized (SEG_LOCK) { Long v = SEG_LASTST.get(key); lastSt = v == null ? -1L : v.longValue(); }
         int best = -1;
         long bestSt = -1L;
         for (int i = 0; i < segs.size(); i++) {
             long st = stOf(segs.get(i));
-            if (st <= t && st > bestSt) { bestSt = st; best = i; }
+            if (st <= t + 2 && st > bestSt) { bestSt = st; best = i; }
         }
-        return best;
-    }
-
-    private static String psegByTime(int idx, long t) {
-        java.util.LinkedHashMap<Long, String> memo = memoOf(idx);
-        synchronized (memo) {
-            String hit = memo.get(Long.valueOf(t));
-            if (hit != null) { jlog("PSEG_REUSE " + idx + " t=" + t); return hit; }
-        }
-        synchronized (segFetchLock(idx)) {
-            java.util.List<String[]> segs = segList(idx, t);
+        if (best < 0) { best = 0; bestSt = stOf(segs.get(0)); }
+        if (bestSt == lastSt && t > bestSt + 2) {
+            dropSegCache(idx);
+            segs = segList(idx, t);
             if (segs == null || segs.isEmpty()) return null;
-            long[] state = stateOf(idx);
-            long lastT = state[0];
-            long lastSt = state[1];
-            double dur = medianDur(segs);
-            long d = lastT > 0 ? t - lastT : Long.MIN_VALUE / 4;
-            int pick = -1;
-            String mode = "seek";
-            if (lastSt > 0 && d >= -1 && d <= 1) {
-                mode = "retry";
-                pick = indexOfSt(segs, lastSt);
-            } else if (lastSt > 0 && d > 1 && d <= (long) (dur * 1.6 + 0.5)) {
-                mode = "adv";
-                int base = indexOfSt(segs, lastSt);
-                pick = base >= 0 ? base + 1 : firstAfter(segs, lastSt);
-                if (pick < 0 || pick >= segs.size()) {
-                    dropSegCache(idx);
-                    segs = segList(idx, t);
-                    if (segs == null || segs.isEmpty()) { jlog("PSEG_TAIL " + idx + " t=" + t); return null; }
-                    pick = firstAfter(segs, lastSt);
-                    if (pick < 0) { jlog("PSEG_TAIL " + idx + " t=" + t + " last=" + stOf(segs.get(segs.size() - 1))); return null; }
-                }
+            best = -1; bestSt = -1L;
+            for (int i = 0; i < segs.size(); i++) {
+                long st = stOf(segs.get(i));
+                if (st <= t + 2 && st > bestSt) { bestSt = st; best = i; }
             }
-            if (pick < 0 || pick >= segs.size()) {
-                mode = "seek";
-                pick = bestBefore(segs, t + 2);
-                if (pick < 0) pick = 0;
-            }
-            String[] sel = segs.get(pick);
-            long stSel = stOf(sel);
-            state[0] = t;
-            state[1] = stSel;
-            synchronized (memo) { memo.put(Long.valueOf(t), sel[2]); }
-            jlog("PSEG_PICK " + idx + " t=" + t + " st=" + stSel + " gap=" + (t - stSel) + " i=" + pick + "/" + segs.size() + " m=" + mode);
-            return sel[2];
+            if (best < 0) { best = 0; bestSt = stOf(segs.get(0)); }
         }
+        synchronized (SEG_LOCK) { SEG_LASTST.put(key, Long.valueOf(bestSt)); }
+        jlog("PSEG_PICK " + idx + " t=" + t + " st=" + bestSt + " gap=" + (t - bestSt) + " i=" + best + "/" + segs.size());
+        return segs.get(best)[2];
     }
 
     private static String programPlaylist(int idx, long pb, long pe) {
