@@ -47,7 +47,7 @@ public class Ysp extends Spider {
     private static final int SEEK_WINDOW_SEGS = 40;
     private static final int SEEK_PLAYLIST_SEGS = 10;
     private static final long SEEK_REFETCH_MS = 1200;
-    private static final long TIMESHIFT_WINDOW_MS = 6L * 3600L * 1000L;
+    private static final long TIMESHIFT_WINDOW_MS = 24L * 3600L * 1000L;
     private static final Map<String, SeekState> SEEK_MAP = new ConcurrentHashMap<String, SeekState>();
 
     private static boolean isEncrypted(String cnlid) {
@@ -452,15 +452,18 @@ public class Ysp extends Spider {
                 long sec = tms / 1000L;
                 long edge = System.currentTimeMillis() / 1000L + serverOffsetSec - 20L;
                 if (sec > edge) sec = edge;
-                String out = "{\"url\":\"http://127.0.0.1:" + proxyPort + "/live/" + idx + "?pb=" + sec
-                    + "\",\"format\":\"application/vnd.apple.mpegurl\"}";
+                String out = "{\"url\":\"http://127.0.0.1:" + proxyPort + "/live/" + idx + ".m3u8?pb=" + sec
+                    + "\",\"format\":\"application/x-mpegURL\"}";
                 jlog("SEEKREQ " + idx + " t=" + sec);
                 sendHttp(c, out.getBytes("UTF-8"), "application/json; charset=utf-8"); return;
             }
             if (path.startsWith("live/")) {
                 try {
                     int idx = -1;
-                    try { idx = Integer.parseInt(path.substring(5)); } catch (Throwable ignore) {}
+                    String ip = path.substring(5);
+                    int dot = ip.indexOf('.');
+                    if (dot > 0) ip = ip.substring(0, dot);
+                    try { idx = Integer.parseInt(ip); } catch (Throwable ignore) {}
                     long pb = 0L;
                     String sk = null;
                     String pbStr = queryParam(query, "pb");
