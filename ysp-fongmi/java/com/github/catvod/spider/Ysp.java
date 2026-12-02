@@ -47,6 +47,7 @@ public class Ysp extends Spider {
     private static final int SEEK_WINDOW_SEGS = 40;
     private static final int SEEK_PLAYLIST_SEGS = 10;
     private static final long SEEK_REFETCH_MS = 1200;
+    private static final long TIMESHIFT_WINDOW_MS = 6L * 3600L * 1000L;
     private static final Map<String, SeekState> SEEK_MAP = new ConcurrentHashMap<String, SeekState>();
 
     private static boolean isEncrypted(String cnlid) {
@@ -254,6 +255,7 @@ public class Ysp extends Spider {
         String txt = new String(b, java.nio.charset.Charset.forName("UTF-8"));
         if (txt.indexOf("#EXTM3U") < 0) return null;
         boolean drm = txt.contains("#EXT-X-KEY:METHOD=SM4");
+        jlog("PLURL " + pu);
         jlog("RAWPL " + CHANNELS[idx][1] + " pb=" + pb + " drm=" + drm + " key=" + txt.contains("#EXT-X-KEY") + " map=" + txt.contains("#EXT-X-MAP"));
         if (txt.indexOf("#EXT-X-STREAM-INF") >= 0) {
             String[] lines = txt.split("\n");
@@ -438,6 +440,22 @@ public class Ysp extends Spider {
                     } else body = new byte[0];
                 } catch (Throwable t) { jlog("TSERR=" + t); body = new byte[0]; }
                 sendHttp(c, body, "video/mp2t"); return;
+            }
+            if (path.startsWith("seek/")) {
+                int idx = -1;
+                try { idx = Integer.parseInt(path.substring(5)); } catch (Throwable ignore) {}
+                long tms = 0L;
+                String tStr = queryParam(query, "time");
+                if (tStr != null) { try { tms = Long.parseLong(tStr); } catch (Throwable ignore) {} }
+                if (tms <= 0L) tms = System.currentTimeMillis();
+                refreshServerTime();
+                long sec = tms / 1000L;
+                long edge = System.currentTimeMillis() / 1000L + serverOffsetSec - 20L;
+                if (sec > edge) sec = edge;
+                String out = "{\"url\":\"http://127.0.0.1:" + proxyPort + "/live/" + idx + "?pb=" + sec
+                    + "\",\"format\":\"application/vnd.apple.mpegurl\"}";
+                jlog("SEEKREQ " + idx + " t=" + sec);
+                sendHttp(c, out.getBytes("UTF-8"), "application/json; charset=utf-8"); return;
             }
             if (path.startsWith("live/")) {
                 try {
@@ -650,16 +668,30 @@ public class Ysp extends Spider {
     @Override
     public String liveContent(String url) throws Exception {
         ensureProxy();
-        StringBuilder sb = new StringBuilder("#EXTM3U\n");
+        long now = System.currentTimeMillis();
+        long start = now - TIMESHIFT_WINDOW_MS;
+        StringBuilder sb = new StringBuilder(1 << 16);
+        sb.append("[");
+        String cur = null;
         for (int i = 0; i < CHANNELS.length; i++) {
-            sb.append("#EXTINF:-1 tvg-id=\"").append(CHANNELS[i][1])
-              .append("\" tvg-name=\"").append(CHANNELS[i][1])
-              .append("\" group-title=\"").append(CHANNELS[i][0])
-              .append("\" catchup=\"append\" catchup-source=\"?pb=${utc:}\"")
-              .append(",").append(CHANNELS[i][1]).append("\n");
-            sb.append(proxyUrl(i)).append("\n");
+            if (!CHANNELS[i][0].equals(cur)) {
+                if (cur != null) sb.append("]},");
+                cur = CHANNELS[i][0];
+                sb.append("{\"name\":\"").append(cur).append("\",\"channel\":[");
+            } else sb.append(",");
+            String name = CHANNELS[i][1];
+            sb.append("{\"name\":\"").append(name).append("\"")
+              .append(",\"tvgId\":\"").append(name).append("\"")
+              .append(",\"tvgName\":\"").append(name).append("\"")
+              .append(",\"urls\":[\"").append(proxyUrl(i)).append("\"]")
+              .append(",\"catchup\":{\"type\":\"append\",\"source\":\"?pb=${utc:}\"}")
+              .append(",\"timeshift\":{\"url\":\"http://127.0.0.1:").append(proxyPort)
+              .append("/seek/").append(i).append("?time={time}\",\"start\":").append(start)
+              .append(",\"window\":").append(TIMESHIFT_WINDOW_MS).append("}}");
         }
-        jlog("LIVE list n=" + CHANNELS.length + " port=" + proxyPort);
+        if (cur != null) sb.append("]}");
+        sb.append("]");
+        jlog("LIVE json n=" + CHANNELS.length + " port=" + proxyPort + " winMs=" + TIMESHIFT_WINDOW_MS);
         return sb.toString();
     }
 }
