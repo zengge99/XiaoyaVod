@@ -247,10 +247,35 @@ public class Ysp extends Spider {
     }
 
     private static String[] fetchSeekPlaylist(int idx, long pb) {
-        String pu = freshPlayurl(idx, pb);
-        if (pu == null) return null;
+        String pk = idx + ":" + pb;
+        String pu = null;
+        long hitAge = -1L;
+        long nowMs = System.currentTimeMillis();
+        synchronized (SEEK_PU) {
+            String v = SEEK_PU.get(pk);
+            Long ms = SEEK_PU_MS.get(pk);
+            if (v != null && ms != null) {
+                long age = nowMs - ms.longValue();
+                if (age >= 0 && age < SEEK_PU_TTL_MS) { pu = v; hitAge = age; }
+            }
+        }
+        if (pu == null) {
+            pu = freshPlayurl(idx, pb);
+            if (pu == null) return null;
+            synchronized (SEEK_PU) { SEEK_PU.put(pk, pu); SEEK_PU_MS.put(pk, Long.valueOf(nowMs)); }
+            jlog("PU_NEW " + CHANNELS[idx][1] + " pb=" + pb);
+        } else {
+            jlog("PU_HIT " + CHANNELS[idx][1] + " pb=" + pb + " age=" + hitAge);
+        }
         byte[] b = fetchUrlBytesRetry(pu, 2);
-        if (b == null) { pu = freshPlayurl(idx, pb); if (pu == null) return null; b = fetchUrlBytesRetry(pu, 2); }
+        if (b == null) {
+            synchronized (SEEK_PU) { SEEK_PU.remove(pk); SEEK_PU_MS.remove(pk); }
+            pu = freshPlayurl(idx, pb);
+            if (pu == null) return null;
+            synchronized (SEEK_PU) { SEEK_PU.put(pk, pu); SEEK_PU_MS.put(pk, Long.valueOf(System.currentTimeMillis())); }
+            jlog("PU_REFRESH " + CHANNELS[idx][1] + " pb=" + pb);
+            b = fetchUrlBytesRetry(pu, 2);
+        }
         if (b == null) return null;
         String txt = new String(b, java.nio.charset.Charset.forName("UTF-8"));
         if (txt.indexOf("#EXTM3U") < 0) return null;
@@ -554,6 +579,12 @@ public class Ysp extends Spider {
     private static final Object SEG_LOCK = new Object();
     private static final java.util.Map<String, java.util.List<String[]>> SEG_CACHE = new java.util.HashMap<String, java.util.List<String[]>>();
     private static final java.util.Map<String, Long> SEG_LASTST = new java.util.HashMap<String, Long>();
+    private static final java.util.Map<String, Object> SEG_LOCKS = new java.util.HashMap<String, Object>();
+    private static final java.util.Map<String, String> SEEK_PU = new java.util.LinkedHashMap<String, String>(16, 0.75f, true) {
+        protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 64; }
+    };
+    private static final java.util.Map<String, Long> SEEK_PU_MS = new java.util.HashMap<String, Long>();
+    private static final long SEEK_PU_TTL_MS = 600000L;
 
     private static long stOf(String[] seg) {
         if (seg == null || seg.length < 1) return -1L;
@@ -582,8 +613,15 @@ public class Ysp extends Spider {
         synchronized (SEG_LOCK) { SEG_CACHE.remove("s" + idx); }
     }
 
-    private static java.util.List<String[]> segList(int idx, long t) {
-        String key = "s" + idx;
+    private static Object segFetchLock(int idx) {
+        synchronized (SEG_LOCK) {
+            Object o = SEG_LOCKS.get("l" + idx);
+            if (o == null) { o = new Object(); SEG_LOCKS.put("l" + idx, o); }
+            return o;
+        }
+    }
+
+    private static java.util.List<String[]> segInRange(String key, long t) {
         synchronized (SEG_LOCK) {
             java.util.List<String[]> cur = SEG_CACHE.get(key);
             if (cur != null && !cur.isEmpty()) {
@@ -592,27 +630,38 @@ public class Ysp extends Spider {
                 if (t >= lo - 5 && t <= hi + 40) return cur;
             }
         }
-        String[] w = fetchSeekPlaylist(idx, t);
-        if (w == null) return null;
-        java.util.List<String[]> raw = parsePlaylist(w[0], w[1]);
-        java.util.List<String[]> ok = new java.util.ArrayList<String[]>();
-        for (int i = 0; i < raw.size(); i++) {
-            long st = starttimeOf(raw.get(i)[2]);
-            if (st > 0) ok.add(new String[]{ String.valueOf(st), raw.get(i)[1], raw.get(i)[2] });
+        return null;
+    }
+
+    private static java.util.List<String[]> segList(int idx, long t) {
+        String key = "s" + idx;
+        java.util.List<String[]> cur = segInRange(key, t);
+        if (cur != null) return cur;
+        synchronized (segFetchLock(idx)) {
+            cur = segInRange(key, t);
+            if (cur != null) return cur;
+            String[] w = fetchSeekPlaylist(idx, t);
+            if (w == null) return null;
+            java.util.List<String[]> raw = parsePlaylist(w[0], w[1]);
+            java.util.List<String[]> ok = new java.util.ArrayList<String[]>();
+            for (int i = 0; i < raw.size(); i++) {
+                long st = starttimeOf(raw.get(i)[2]);
+                if (st > 0) ok.add(new String[]{ String.valueOf(st), raw.get(i)[1], raw.get(i)[2] });
+            }
+            if (ok.isEmpty()) return null;
+            for (int i = 1; i < ok.size(); i++) {
+                String[] v = ok.get(i);
+                long vs = stOf(v);
+                int j = i - 1;
+                while (j >= 0 && stOf(ok.get(j)) > vs) { ok.set(j + 1, ok.get(j)); j--; }
+                ok.set(j + 1, v);
+            }
+            synchronized (SEG_LOCK) { SEG_CACHE.put(key, ok); }
+            long d0 = ok.size() > 1 ? stOf(ok.get(1)) - stOf(ok.get(0)) : -1;
+            jlog("PLSEG " + idx + " t=" + t + " n=" + ok.size() + " first=" + stOf(ok.get(0))
+                + " last=" + stOf(ok.get(ok.size() - 1)) + " d0=" + d0);
+            return ok;
         }
-        if (ok.isEmpty()) return null;
-        for (int i = 1; i < ok.size(); i++) {
-            String[] v = ok.get(i);
-            long vs = stOf(v);
-            int j = i - 1;
-            while (j >= 0 && stOf(ok.get(j)) > vs) { ok.set(j + 1, ok.get(j)); j--; }
-            ok.set(j + 1, v);
-        }
-        synchronized (SEG_LOCK) { SEG_CACHE.put(key, ok); }
-        long d0 = ok.size() > 1 ? stOf(ok.get(1)) - stOf(ok.get(0)) : -1;
-        jlog("PLSEG " + idx + " t=" + t + " n=" + ok.size() + " first=" + stOf(ok.get(0))
-            + " last=" + stOf(ok.get(ok.size() - 1)) + " d0=" + d0);
-        return ok;
     }
 
     private static String psegByTime(int idx, long t) {
