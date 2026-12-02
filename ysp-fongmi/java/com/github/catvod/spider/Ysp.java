@@ -469,9 +469,19 @@ public class Ysp extends Spider {
                 String real = (idx >= 0 && t > 0) ? psegByTime(idx, t) : null;
                 if (real == null) { jlog("PSEG_MISS " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
                 boolean drm = idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]);
-                String loc = "http://127.0.0.1:" + proxyPort + "/abs/" + idx + "/" + (drm ? "1" : "0") + "/" + b64url(real);
-                jlog("PSEG " + idx + " t=" + t + " drm=" + drm);
-                sendRedirect(c, loc); return;
+                byte[] praw = fetchUrlBytesRetry(real, 3);
+                if (praw != null && drm) {
+                    String name = replaySegName(idx, real);
+                    if (name != null && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(name)) {
+                        byte[] dec = CctvDrmSegmentDecryptor.INSTANCE.decrypt(praw, name);
+                        boolean same = dec == null || dec == praw || (dec.length == praw.length && java.util.Arrays.equals(dec, praw));
+                        if (!same) praw = dec;
+                        jlog("PSEG_DRM " + idx + " name=" + name + " applied=" + (!same));
+                    } else jlog("PSEG_DRM_UNSUP " + idx);
+                }
+                if (praw == null) { jlog("PSEG_FAIL " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
+                jlog("PSEG " + idx + " t=" + t + " drm=" + drm + " n=" + praw.length);
+                sendHttp(c, praw, "video/mp2t"); return;
             }
             if (path.startsWith("live/")) {
                 try {
@@ -560,7 +570,7 @@ public class Ysp extends Spider {
     private static String programPlaylist(int idx, long pb, long pe) {
         refreshServerTime();
         long nowSec = System.currentTimeMillis() / 1000 + serverOffsetSec;
-        if (pe > nowSec) pe = nowSec;
+        if (pe > nowSec - 20) pe = nowSec - 20;
         if (pe - pb < 60) return null;
         if (pe - pb > 4 * 3600) pe = pb + 4 * 3600;
         String key = idx + ":" + pb + ":" + pe;
@@ -576,7 +586,7 @@ public class Ysp extends Spider {
             if (n > 0 && sum > 0) dur = sum / n;
         }
         if (dur < 2 || dur > 15) dur = 5.28;
-        int count = (int) Math.ceil((pe - pb) / dur);
+        int count = (int) Math.floor((pe - pb) / dur);
         if (count < 1) count = 1;
         if (count > 5000) count = 5000;
         StringBuilder sb = new StringBuilder();
@@ -620,6 +630,8 @@ public class Ysp extends Spider {
         String[] paths = {
             "/sdcard/TV/ysp_java.log",
             "/sdcard/Android/data/com.fongmi.android.tv/files/ysp_java.log",
+            "/sdcard/Android/data/com.fongmi.android.t9/files/ysp_java.log",
+            "/storage/emulated/0/Android/data/com.fongmi.android.t9/files/ysp_java.log",
             "/data/local/tmp/ysp_java.log"
         };
         for (int i = 0; i < paths.length; i++) {
