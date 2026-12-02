@@ -37,7 +37,6 @@ public class Ysp extends Spider {
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
     private static final String SO_VER = "20261130a";
-    private static final long TS_WINDOW_MS = 21600000L;
     private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
     private static volatile long lastServerFetchMs = 0;
@@ -49,17 +48,6 @@ public class Ysp extends Spider {
     private static final int SEEK_PLAYLIST_SEGS = 10;
     private static final long SEEK_REFETCH_MS = 1200;
     private static final Map<String, SeekState> SEEK_MAP = new ConcurrentHashMap<String, SeekState>();
-
-    // ===== 单档回看（EPG 节目长度 + 全量清单 + 按需取段） =====
-    private static final int PROG_DEFAULT_LEN = 1800;
-    private static final int PROG_MAX_SEGS = 1800;
-    private static volatile byte[] LAST_SEG = null;
-    private static final Map<String, byte[]> SEG_CACHE = new java.util.LinkedHashMap<String, byte[]>(8, 0.75f, false) {
-        protected boolean removeEldestEntry(Map.Entry<String, byte[]> e) { return size() > 8; }
-    };
-    private static final Map<String, String> SEG_RES = new java.util.LinkedHashMap<String, String>(128, 0.75f, false) {
-        protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 128; }
-    };
 
     private static boolean isEncrypted(String cnlid) {
         for (int i = 0; i < ENC_CNLID.length; i++) if (ENC_CNLID[i].equals(cnlid)) return true;
@@ -257,9 +245,7 @@ public class Ysp extends Spider {
         return null;
     }
 
-    private static String[] fetchSeekPlaylist(int idx, long pb) { return fetchSeekPlaylist(idx, pb, false); }
-
-    private static String[] fetchSeekPlaylist(int idx, long pb, boolean quiet) {
+    private static String[] fetchSeekPlaylist(int idx, long pb) {
         String pu = freshPlayurl(idx, pb);
         if (pu == null) return null;
         byte[] b = fetchUrlBytesRetry(pu, 2);
@@ -268,7 +254,7 @@ public class Ysp extends Spider {
         String txt = new String(b, java.nio.charset.Charset.forName("UTF-8"));
         if (txt.indexOf("#EXTM3U") < 0) return null;
         boolean drm = txt.contains("#EXT-X-KEY:METHOD=SM4");
-        if (!quiet) jlog("RAWPL " + CHANNELS[idx][1] + " pb=" + pb + " drm=" + drm + " key=" + txt.contains("#EXT-X-KEY") + " map=" + txt.contains("#EXT-X-MAP"));
+        jlog("RAWPL " + CHANNELS[idx][1] + " pb=" + pb + " drm=" + drm + " key=" + txt.contains("#EXT-X-KEY") + " map=" + txt.contains("#EXT-X-MAP"));
         if (txt.indexOf("#EXT-X-STREAM-INF") >= 0) {
             String[] lines = txt.split("\n");
             String sub = null;
@@ -364,14 +350,11 @@ public class Ysp extends Spider {
         SeekState(long startPb) { this.startPb = startPb; this.startedMs = System.currentTimeMillis(); }
     }
 
-    private static String replaySegName(int idx, String url) { return replaySegName(idx, url, -1); }
-
-    private static String replaySegName(int idx, String url, long stExplicit) {
+    private static String replaySegName(int idx, String url) {
         String sid = queryParam(url.indexOf('?') >= 0 ? url.substring(url.indexOf('?') + 1) : "", "sid");
         String st = queryParam(url.indexOf('?') >= 0 ? url.substring(url.indexOf('?') + 1) : "", "starttime");
         if (sid == null && idx >= 0 && idx < CHANNELS.length) sid = CHANNELS[idx][2];
         if (sid == null || sid.length() < 8) return null;
-        if (stExplicit > 0) st = String.valueOf(stExplicit);
         if (st == null) st = String.valueOf(System.currentTimeMillis() / 1000);
         return sid + "_dlna-" + st + ".ts";
     }
@@ -390,325 +373,6 @@ public class Ysp extends Spider {
         if (m3u8.indexOf("#EXTM3U") < 0) return null;
         String dir = pu.substring(0, pu.lastIndexOf('/') + 1);
         return new String[]{m3u8, dir, pu};
-    }
-
-    private static String liveBody(int idx) {
-        String[] md = m3u8AndDir(idx, false);
-        if (md == null) return "#EXTM3U\n";
-        StringBuilder out = new StringBuilder();
-        String[] lines = md[0].split("\n");
-        for (int i = 0; i < lines.length; i++) {
-            String ln = lines[i].trim();
-            if (ln.startsWith("#EXT-X-KEY")) continue;
-            if (!ln.startsWith("#") && ln.length() > 0 && !ln.startsWith("http")) ln = md[1] + ln;
-            if (!ln.startsWith("#") && ln.startsWith("http")) {
-                String nm = ln.substring(ln.lastIndexOf('/') + 1);
-                ln = "http://127.0.0.1:" + proxyPort + "/ts/" + idx + "/" + nm;
-            }
-            out.append(ln).append("\n");
-        }
-        jlog("M3U " + idx + " len=" + out.length());
-        return out.toString();
-    }
-
-    private static String segStarttime(String u) {
-        int q = u.indexOf('?');
-        if (q < 0) return null;
-        return queryParam(u.substring(q + 1), "starttime");
-    }
-
-    private static String withStarttime(String u, long st) {
-        int q = u.indexOf('?');
-        String head = q >= 0 ? u.substring(0, q) : u;
-        String tail = q >= 0 ? u.substring(q) : "";
-        String head2 = head.replaceAll("(_dlna-)(\\d{8,})", "$1" + st);
-        if (head2.equals(head)) {
-            head2 = head.replaceAll("(drm-|-|/)(\\d{10})(\\.ts)", "$1" + st + "$3");
-        }
-        if (q < 0) return head2;
-        String[] parts = tail.substring(1).split("&");
-        StringBuilder sb = new StringBuilder(head2).append('?');
-        for (int i = 0; i < parts.length; i++) {
-            if (i > 0) sb.append('&');
-            int eq = parts[i].indexOf('=');
-            if (eq > 0 && parts[i].substring(0, eq).equals("starttime")) sb.append("starttime=").append(st);
-            else sb.append(parts[i]);
-        }
-        return sb.toString();
-    }
-
-    private static String resolveSegUrl(int idx, long st) {
-        String key = idx + ":" + st;
-        synchronized (SEG_RES) { String c = SEG_RES.get(key); if (c != null) return c; }
-        String[] got = fetchSeekPlaylist(idx, st);
-        if (got == null) { jlog("RES_NOPL " + key); return null; }
-        java.util.List<String[]> segs = parsePlaylist(got[0], got[1]);
-        if (segs.isEmpty()) { jlog("RES_EMPTY " + key); return null; }
-        String best = null; long bestDiff = Long.MAX_VALUE; String bestSt = null; double bestDur = 4;
-        for (int i = 0; i < segs.size(); i++) {
-            String ss = segStarttime(segs.get(i)[2]);
-            if (ss == null) continue;
-            long t = -1;
-            try { t = Long.parseLong(ss); } catch (Throwable ignore) {}
-            if (t <= 0) continue;
-            long diff = Math.abs(t - st);
-            if (diff < bestDiff) { bestDiff = diff; best = segs.get(i)[2]; bestSt = ss; try { bestDur = Double.parseDouble(segs.get(i)[1]); } catch (Throwable ignore) {} }
-        }
-        if (best == null) { jlog("RES_NOST " + key + " n=" + segs.size()); return null; }
-        synchronized (SEG_RES) {
-            for (int i = 0; i < segs.size(); i++) {
-                String ss = segStarttime(segs.get(i)[2]);
-                if (ss != null) SEG_RES.put(idx + ":" + ss, segs.get(i)[2]);
-            }
-            SEG_RES.put(key, best);
-        }
-        jlog("RES " + key + " -> st=" + bestSt + " diff=" + bestDiff + " dur=" + bestDur + " u=" + clip(best));
-        return best;
-    }
-
-    private static String crcOf(byte[] b) {
-        try {
-            java.util.zip.CRC32 c = new java.util.zip.CRC32();
-            c.update(b, 0, Math.min(b.length, 4096));
-            return Long.toHexString(c.getValue());
-        } catch (Throwable t) { return "?"; }
-    }
-
-    private static String clip(String s) {
-        if (s == null) return "null";
-        return s.length() <= 160 ? s : s.substring(0, 160) + "...";
-    }
-
-    private static final Map<String, java.util.List<String[]>> PROG_CACHE = new java.util.LinkedHashMap<String, java.util.List<String[]>>(4, 0.75f, false) {
-        protected boolean removeEldestEntry(Map.Entry<String, java.util.List<String[]>> e) { return size() > 4; }
-    };
-
-    private static volatile int LastPdtN = 0;
-
-    private static long parsePdt(String s) {
-        if (s == null) return -1;
-        String t = s.trim();
-        if (t.length() < 19) return -1;
-        try {
-            int y = Integer.parseInt(t.substring(0, 4));
-            int mo = Integer.parseInt(t.substring(5, 7));
-            int d = Integer.parseInt(t.substring(8, 10));
-            int h = Integer.parseInt(t.substring(11, 13));
-            int mi = Integer.parseInt(t.substring(14, 16));
-            int se = Integer.parseInt(t.substring(17, 19));
-            java.util.Calendar c = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
-            c.clear();
-            c.set(y, mo - 1, d, h, mi, se);
-            long epoch = c.getTimeInMillis() / 1000;
-            int idx = -1;
-            for (int i = 19; i < t.length(); i++) {
-                char ch = t.charAt(i);
-                if (ch == '+' || ch == '-') { idx = i; break; }
-            }
-            if (idx > 0 && t.length() >= idx + 6) {
-                int oh = Integer.parseInt(t.substring(idx + 1, idx + 3));
-                int om = Integer.parseInt(t.substring(idx + 4, idx + 6));
-                int off = oh * 3600 + om * 60;
-                epoch += (t.charAt(idx) == '+') ? -off : off;
-            }
-            return epoch;
-        } catch (Throwable e) { return -1; }
-    }
-
-    private static java.util.List<String[]> deriveSegs(java.util.List<String[]> segs, long startAt) {
-        java.util.List<String[]> out = new java.util.ArrayList<String[]>();
-        double cur = startAt;
-        int pdtN = 0;
-        for (int i = 0; i < segs.size(); i++) {
-            double d = 4.0;
-            try { d = Double.parseDouble(segs.get(i)[1]); } catch (Throwable ignore) {}
-            long st = Math.round(cur);
-            long pdt = parsePdt(segs.get(i)[0]);
-            if (pdt > 0) { st = pdt; pdtN++; }
-            else if (i == 0) {
-                String ex = segStarttime(segs.get(i)[2]);
-                if (ex != null) { try { st = Long.parseLong(ex); } catch (Throwable ignore) {} }
-            }
-            out.add(new String[]{String.valueOf(st), String.format(java.util.Locale.US, "%.3f", d), segs.get(i)[2], String.valueOf(startAt)});
-            cur = st + d;
-        }
-        LastPdtN = pdtN;
-        return out;
-    }
-
-    private static java.util.List<String[]> sampleProgram(int idx, long pb, int len) {
-        String ck = idx + ":" + pb + ":" + len;
-        synchronized (PROG_CACHE) {
-            java.util.List<String[]> c = PROG_CACHE.get(ck);
-            if (c != null) return c;
-        }
-        final int step = 24;
-        int n = (int) Math.ceil((double) len / step);
-        if (n < 1) n = 1;
-        if (n > 150) n = 150;
-        java.util.List<String[]> all = new java.util.ArrayList<String[]>();
-        ExecutorService pool = Executors.newFixedThreadPool(12);
-        try {
-            java.util.List<Future<java.util.List<String[]>>> fs = new java.util.ArrayList<Future<java.util.List<String[]>>>();
-            for (int i = 0; i < n; i++) {
-                final long t = pb + (long) i * step;
-                fs.add(pool.submit(new Callable<java.util.List<String[]>>() {
-                    public java.util.List<String[]> call() {
-                        String[] g = fetchSeekPlaylist(idx, t, true);
-                        if (g == null) return null;
-                        java.util.List<String[]> ds = deriveSegs(parsePlaylist(g[0], g[1]), t);
-                        java.util.List<String[]> keep = new java.util.ArrayList<String[]>();
-                        for (int j = 0; j < ds.size(); j++) {
-                            long stv = -1;
-                            try { stv = Long.parseLong(ds.get(j)[0]); } catch (Throwable ignore) {}
-                            if (stv >= t && stv < t + 24) keep.add(ds.get(j));
-                        }
-                        return keep;
-                    }
-                }));
-            }
-            for (int i = 0; i < fs.size(); i++) {
-                try {
-                    java.util.List<String[]> ss = fs.get(i).get(25, java.util.concurrent.TimeUnit.SECONDS);
-                    if (ss != null) all.addAll(ss);
-                } catch (Throwable ignore) {}
-            }
-        } finally { pool.shutdownNow(); }
-        java.util.TreeMap<Long, String[]> map = new java.util.TreeMap<Long, String[]>();
-        for (int i = 0; i < all.size(); i++) {
-            long t = -1;
-            try { t = Long.parseLong(all.get(i)[0]); } catch (Throwable ignore) {}
-            if (t < pb || t >= pb + len) continue;
-            Long lo = map.floorKey(t);
-            Long hi = map.ceilingKey(t);
-            if (lo != null && t - lo < 2) continue;
-            if (hi != null && hi - t < 2) continue;
-            map.put(t, all.get(i));
-        }
-        // 补洞：起点到下一个分片之间超过 8s 的，按缺口时间再拉一次
-        int fixes = 0;
-        java.util.List<Long> keys = new java.util.ArrayList<Long>(map.keySet());
-        for (int i = 0; i + 1 < keys.size() && fixes < 12; i++) {
-            long a = keys.get(i);
-            long b = keys.get(i + 1);
-            if (b - a > 8) {
-                fixes++;
-                String[] g = fetchSeekPlaylist(idx, a + 2, true);
-                if (g != null) {
-                    java.util.List<String[]> ss = deriveSegs(parsePlaylist(g[0], g[1]), a + 2);
-                    for (int j = 0; j < ss.size(); j++) {
-                        long t = -1;
-                        try { t = Long.parseLong(ss.get(j)[0]); } catch (Throwable ignore) {}
-                        if (t < a + 2 || t >= a + 2 + 24) continue;
-                        if (t < pb || t >= pb + len) continue;
-                        Long lo2 = map.floorKey(t);
-                        Long hi2 = map.ceilingKey(t);
-                        if (lo2 != null && t - lo2 < 3) continue;
-                        if (hi2 != null && hi2 - t < 3) continue;
-                        map.put(t, ss.get(j));
-                    }
-                }
-            }
-        }
-        java.util.List<String[]> out = new java.util.ArrayList<String[]>(map.values());
-        synchronized (PROG_CACHE) { PROG_CACHE.put(ck, out); }
-        jlog("PROG_SAMPLE " + idx + " pb=" + pb + " len=" + len + " req=" + n + " got=" + out.size() + " fixes=" + fixes);
-        return out;
-    }
-
-    private static String progPlaylist(int idx, long pb, int len) {
-        java.util.List<String[]> sampled = sampleProgram(idx, pb, len);
-        if (sampled.size() >= 3) {
-            String[] got0 = fetchSeekPlaylist(idx, pb, true);
-            boolean drm0 = got0 != null && "1".equals(got0[2]);
-            double total = 0;
-            StringBuilder ssb = new StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n");
-            double maxDur = 4;
-            int sn = sampled.size();
-            double[] durs = new double[sn];
-            int gaps = 0;
-            for (int i = 0; i < sn; i++) {
-                double d = 4.0;
-                try { d = Double.parseDouble(sampled.get(i)[1]); } catch (Throwable ignore) {}
-                if (i + 1 < sn) {
-                    try {
-                        long a = Long.parseLong(sampled.get(i)[0]);
-                        long b = Long.parseLong(sampled.get(i + 1)[0]);
-                        long diff = b - a;
-                        if (diff >= 1 && diff <= 30) d = diff;
-                        else if (diff > 30) { d = 6.0; gaps++; }
-                    } catch (Throwable ignore) {}
-                }
-                durs[i] = d;
-                if (d > maxDur) maxDur = d;
-                total += d;
-            }
-            ssb.append("#EXT-X-TARGETDURATION:").append((long) Math.ceil(maxDur)).append("\n#EXT-X-MEDIA-SEQUENCE:0\n");
-            String lastWin = null;
-            int disc = 0;
-            for (int i = 0; i < sampled.size(); i++) {
-                String[] sg = sampled.get(i);
-                String win = sg.length > 3 ? sg[3] : "";
-                if (lastWin != null && !lastWin.equals(win)) { ssb.append("#EXT-X-DISCONTINUITY\n"); disc++; }
-                lastWin = win;
-                double d = durs[i];
-                ssb.append("#EXTINF:").append(String.format(java.util.Locale.US, "%.3f", d)).append(",\n");
-                ssb.append("http://127.0.0.1:").append(proxyPort).append("/abs/").append(idx).append("/").append(drm0 ? "1" : "0").append("/").append(sg[0]).append("/").append(b64url(sg[2])).append("\n");
-            }
-            ssb.append("#EXT-X-ENDLIST\n");
-            String st0 = segStarttime(sampled.get(0)[2]);
-            String stN = segStarttime(sampled.get(sampled.size() - 1)[2]);
-            jlog("PROG " + idx + " pb=" + pb + " len=" + len + " REAL segs=" + sampled.size() + " total=" + Math.round(total) + " gaps=" + gaps + " disc=" + disc + " pdt=" + LastPdtN + " st0=" + st0 + " stN=" + stN);
-            return ssb.toString();
-        }
-        String[] got = fetchSeekPlaylist(idx, pb);
-        if (got == null) { jlog("PROG_NOPL " + idx + " pb=" + pb); return null; }
-        boolean drm = "1".equals(got[2]);
-        java.util.List<String[]> segs = parsePlaylist(got[0], got[1]);
-        if (segs.isEmpty()) { jlog("PROG_EMPTY " + idx + " pb=" + pb); return null; }
-        long anchorSt = -1;
-        double dur = 0;
-        String anchor = null;
-        for (int i = 0; i < segs.size(); i++) {
-            String st = segStarttime(segs.get(i)[2]);
-            if (st == null) continue;
-            try { anchorSt = Long.parseLong(st); } catch (Throwable t) { anchorSt = -1; }
-            try { dur = Double.parseDouble(segs.get(i)[1]); } catch (Throwable t) { dur = 4.0; }
-            if (anchorSt > 0) { anchor = segs.get(i)[2]; break; }
-        }
-        StringBuilder sb = new StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n");
-        jlog("PROG_RAW " + idx + " pb=" + pb + " n=" + segs.size() + " drm=" + drm + " anchorSt=" + anchorSt + " dur=" + dur + " first=" + clip(segs.get(0)[2]));
-        if (anchor != null && dur >= 1.0) {
-            int count = (int) Math.ceil((double) len / dur);
-            if (count < 1) count = 1;
-            if (count > PROG_MAX_SEGS) count = PROG_MAX_SEGS;
-            String durStr = String.format(java.util.Locale.US, "%.3f", dur);
-            java.util.HashSet<String> uniq = new java.util.HashSet<String>();
-            sb.append("#EXT-X-TARGETDURATION:").append((long) Math.ceil(dur)).append("\n");
-            sb.append("#EXT-X-MEDIA-SEQUENCE:0\n");
-            for (int k = 0; k < count; k++) {
-                String u = withStarttime(anchor, anchorSt + Math.round(k * dur));
-                uniq.add(u);
-                sb.append("#EXTINF:").append(durStr).append(",\n");
-                sb.append("http://127.0.0.1:").append(proxyPort).append("/absq/").append(idx).append("/").append(drm ? "1" : "0").append("/").append(anchorSt + Math.round(k * dur)).append("\n");
-            }
-            sb.append("#EXT-X-ENDLIST\n");
-            jlog("PROG " + idx + " pb=" + pb + " len=" + len + " segs=" + count + " uniq=" + uniq.size() + " lastSt=" + (anchorSt + Math.round((count - 1) * dur)));
-            if (uniq.size() <= 1) jlog("PROG_SAMEURL anchor=" + clip(anchor));
-            return sb.toString();
-        }
-        double total = 0;
-        for (int i = 0; i < segs.size(); i++) {
-            String[] sg = segs.get(i);
-            double d = 4.0;
-            try { d = Double.parseDouble(sg[1]); } catch (Throwable t) {}
-            total += d;
-            sb.append("#EXTINF:").append(String.format(java.util.Locale.US, "%.3f", d)).append(",\n");
-            sb.append("http://127.0.0.1:").append(proxyPort).append("/abs/").append(idx).append("/").append(drm ? "1" : "0").append("/").append(b64url(sg[2])).append("\n");
-        }
-        sb.append("#EXT-X-ENDLIST\n");
-        jlog("PROG_RAWONLY " + idx + " pb=" + pb + " segs=" + segs.size() + " total=" + total);
-        return sb.toString();
     }
 
     private static void handleProxy(Socket c) {
@@ -730,32 +394,14 @@ public class Ysp extends Spider {
                 String au;
                 boolean drm = false;
                 int idx = -1;
-                long stAbs = -1;
                 if (p1 > 0 && p2 > p1) {
                     try { idx = Integer.parseInt(rest.substring(0, p1)); } catch (Throwable ignore) {}
                     drm = "1".equals(rest.substring(p1 + 1, p2));
-                    int p3 = rest.indexOf('/', p2 + 1);
-                    if (p3 > p2) {
-                        try { stAbs = Long.parseLong(rest.substring(p2 + 1, p3)); } catch (Throwable ignore) {}
-                        au = unb64url(rest.substring(p3 + 1));
-                    } else au = unb64url(rest.substring(p2 + 1));
+                    au = unb64url(rest.substring(p2 + 1));
                 } else au = unb64url(rest);
                 byte[] raw = fetchUrlBytesRetry(au, 3);
-                if (raw == null) raw = fetchUrlBytesRetry(au, 2);
-                if (raw == null) {
-                    String sts = segStarttime(au);
-                    if (sts != null) {
-                        try {
-                            long stt = Long.parseLong(sts);
-                            synchronized (SEG_RES) { SEG_RES.remove(idx + ":" + stt); }
-                            String fresh = resolveSegUrl(idx, stt);
-                            if (fresh != null && !fresh.equals(au)) { au = fresh; raw = fetchUrlBytesRetry(au, 2); jlog("ABS_RERES " + idx + " st=" + stt); }
-                        } catch (Throwable ignore) {}
-                    }
-                }
-                if (raw == null && LAST_SEG != null) { raw = LAST_SEG; jlog("ABS_STALE " + au.substring(0, Math.min(60, au.length()))); }
                 if (raw != null && drm) {
-                    String name = replaySegName(idx, au, stAbs);
+                    String name = replaySegName(idx, au);
                     boolean sup = name != null && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(name);
                     if (sup) {
                         byte[] dec = CctvDrmSegmentDecryptor.INSTANCE.decrypt(raw, name);
@@ -764,45 +410,7 @@ public class Ysp extends Spider {
                         jlog("ABS_DRM " + (idx >= 0 ? CHANNELS[idx][1] : "?") + " name=" + name + " applied=" + (!same) + " n=" + raw.length);
                     } else jlog("ABS_DRM_UNSUP " + (idx >= 0 ? CHANNELS[idx][1] : "?") + " name=" + name);
                 }
-                if (raw != null) {
-                    LAST_SEG = raw;
-                    synchronized (SEG_CACHE) { SEG_CACHE.put(au, raw); }
-                    jlog("ABS_OK st=" + stAbs + " n=" + raw.length + " crc=" + crcOf(raw));
-                }
-                else jlog("ABS_FAIL " + au.substring(0, Math.min(80, au.length())));
-                sendHttp(c, raw != null ? raw : new byte[0], "video/mp2t"); return;
-            }
-            if (path.startsWith("absq/")) {
-                int idx = -1; boolean drm = false; long st = 0;
-                try {
-                    String rest = path.substring(5);
-                    int p1 = rest.indexOf('/');
-                    int p2 = p1 >= 0 ? rest.indexOf('/', p1 + 1) : -1;
-                    if (p1 > 0 && p2 > p1) {
-                        try { idx = Integer.parseInt(rest.substring(0, p1)); } catch (Throwable ignore) {}
-                        drm = "1".equals(rest.substring(p1 + 1, p2));
-                        try { st = Long.parseLong(rest.substring(p2 + 1)); } catch (Throwable ignore) {}
-                    }
-                } catch (Throwable ignore) {}
-                byte[] raw = null;
-                String au = st > 0 ? resolveSegUrl(idx, st) : null;
-                if (au != null) {
-                    raw = fetchUrlBytesRetry(au, 3);
-                    if (raw == null) raw = fetchUrlBytesRetry(au, 2);
-                    if (raw != null && drm) {
-                        String name = replaySegName(idx, au);
-                        boolean sup = name != null && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(name);
-                        if (sup) {
-                            byte[] dec = CctvDrmSegmentDecryptor.INSTANCE.decrypt(raw, name);
-                            boolean same = dec == null || dec == raw || (dec.length == raw.length && java.util.Arrays.equals(dec, raw));
-                            if (!same) raw = dec;
-                            jlog("ABSQ_DRM " + idx + " name=" + name + " applied=" + (!same));
-                        } else jlog("ABSQ_DRM_UNSUP " + idx + " name=" + name);
-                    }
-                }
-                if (raw == null && LAST_SEG != null) { raw = LAST_SEG; jlog("ABSQ_STALE " + idx + " st=" + st); }
-                if (raw != null) { LAST_SEG = raw; jlog("ABSQ_OK st=" + st + " n=" + raw.length + " crc=" + crcOf(raw) + " u=" + clip(au)); }
-                else jlog("ABSQ_FAIL " + idx + " st=" + st);
+                if (raw == null) jlog("ABS_FAIL " + au.substring(0, Math.min(80, au.length())));
                 sendHttp(c, raw != null ? raw : new byte[0], "video/mp2t"); return;
             }
             if (path.startsWith("ts/")) {
@@ -831,45 +439,6 @@ public class Ysp extends Spider {
                 } catch (Throwable t) { jlog("TSERR=" + t); body = new byte[0]; }
                 sendHttp(c, body, "video/mp2t"); return;
             }
-            if (path.startsWith("seek/")) {
-                try {
-                    int idx = -1;
-                    try { idx = Integer.parseInt(path.substring(5)); } catch (Throwable ignore) {}
-                    long tMs = 0;
-                    String tStr = queryParam(query, "time");
-                    if (tStr != null) { try { tMs = Long.parseLong(tStr); } catch (Throwable ignore) {} }
-                    refreshServerTime();
-                    long nowSec = System.currentTimeMillis() / 1000 + serverOffsetSec;
-                    long pb = tMs > 0 ? tMs / 1000 : nowSec - 60;
-                    long edge = nowSec - 5;
-                    if (pb > edge) pb = edge;
-                    long floor = nowSec - TS_WINDOW_MS / 1000;
-                    if (pb < floor) pb = floor;
-                    if (pb < 1) pb = 1;
-                    jlog("SEEKREQ " + idx + " t=" + tMs);
-                    sendHttp(c, ("{\"url\":\"http://127.0.0.1:" + proxyPort + "/live/" + idx + "?pb=" + pb
-                        + "\",\"format\":\"application/vnd.apple.mpegurl\"}").getBytes("UTF-8"), "application/json"); return;
-                } catch (Throwable t) { jlog("SEEKERR=" + t); }
-                sendHttp(c, "{}".getBytes("UTF-8"), "application/json"); return;
-            }
-            if (path.startsWith("prog/")) {
-                try {
-                    int idx = -1;
-                    try { idx = Integer.parseInt(path.substring(5)); } catch (Throwable ignore) {}
-                    long pb = 0L;
-                    int len = PROG_DEFAULT_LEN;
-                    String pbStr = queryParam(query, "pb");
-                    String lenStr = queryParam(query, "len");
-                    if (pbStr != null) { try { pb = Long.parseLong(pbStr); } catch (Throwable ignore) {} }
-                    if (lenStr != null) { try { len = Integer.parseInt(lenStr); } catch (Throwable ignore) {} }
-                    if (len < 60) len = 60;
-                    if (len > 4 * 3600) len = 4 * 3600;
-                    String pl = pb > 0 ? progPlaylist(idx, pb, len) : liveBody(idx);
-                    body = (pl != null ? pl : "#EXTM3U\n").getBytes("UTF-8");
-                    sendHttp(c, body, ctype); return;
-                } catch (Throwable t) { jlog("PROGERR=" + t); body = "#EXTM3U\n".getBytes("UTF-8"); }
-                sendHttp(c, body, ctype); return;
-            }
             if (path.startsWith("live/")) {
                 try {
                     int idx = -1;
@@ -897,7 +466,23 @@ public class Ysp extends Spider {
                         jlog("SEEK " + idx + " " + sk + " len=" + body.length);
                         sendHttp(c, body, ctype); return;
                     }
-                    body = liveBody(idx).getBytes("UTF-8");
+                    String[] md = m3u8AndDir(idx, false);
+                    if (md != null) {
+                        StringBuilder out = new StringBuilder();
+                        String[] lines = md[0].split("\n");
+                        for (int i = 0; i < lines.length; i++) {
+                            String ln = lines[i].trim();
+                            if (ln.startsWith("#EXT-X-KEY")) continue;
+                            if (!ln.startsWith("#") && ln.length() > 0 && !ln.startsWith("http")) ln = md[1] + ln;
+                            if (!ln.startsWith("#") && ln.startsWith("http")) {
+                                String nm = ln.substring(ln.lastIndexOf('/') + 1);
+                                ln = "http://127.0.0.1:" + proxyPort + "/ts/" + idx + "/" + nm;
+                            }
+                            out.append(ln).append("\n");
+                        }
+                        body = out.toString().getBytes("UTF-8");
+                        jlog("M3U " + idx + " len=" + body.length);
+                    } else body = "#EXTM3U\n".getBytes("UTF-8");
                 } catch (Throwable t) { jlog("M3UERR=" + t); body = "#EXTM3U\n".getBytes("UTF-8"); }
                 sendHttp(c, body, ctype); return;
             }
@@ -919,11 +504,6 @@ public class Ysp extends Spider {
     private static String proxyUrl(int idx) {
         ensureProxy();
         return "http://127.0.0.1:" + proxyPort + "/live/" + idx;
-    }
-
-    private static String progUrl(int idx) {
-        ensureProxy();
-        return "http://127.0.0.1:" + proxyPort + "/prog/" + idx;
     }
 
     private static void jlog(String s) {
@@ -1067,46 +647,9 @@ public class Ysp extends Spider {
         jlog("CK_INIT_DONE");
     }
 
-
-    private static boolean hostHasTimeshift() {
-        try { Class.forName("com.fongmi.android.tv.bean.Timeshift"); return true; } catch (Throwable t) { return false; }
-    }
-
-    private String liveContentJson() throws Exception {
-        org.json.JSONArray groups = new org.json.JSONArray();
-        java.util.LinkedHashMap<String, org.json.JSONArray> gm = new java.util.LinkedHashMap<String, org.json.JSONArray>();
-        long now = System.currentTimeMillis();
-        for (int i = 0; i < CHANNELS.length; i++) {
-            org.json.JSONArray chs = gm.get(CHANNELS[i][0]);
-            if (chs == null) { chs = new org.json.JSONArray(); gm.put(CHANNELS[i][0], chs); }
-            org.json.JSONObject c = new org.json.JSONObject();
-            c.put("name", CHANNELS[i][1]);
-            c.put("tvgId", CHANNELS[i][1]);
-            c.put("tvgName", CHANNELS[i][1]);
-            org.json.JSONArray urls = new org.json.JSONArray();
-            urls.put("http://127.0.0.1:" + proxyPort + "/live/" + i);
-            c.put("urls", urls);
-            org.json.JSONObject ts = new org.json.JSONObject();
-            ts.put("url", "http://127.0.0.1:" + proxyPort + "/seek/" + i + "?time={time}");
-            ts.put("start", now - TS_WINDOW_MS);
-            ts.put("window", TS_WINDOW_MS);
-            c.put("timeshift", ts);
-            chs.put(c);
-        }
-        for (Map.Entry<String, org.json.JSONArray> e : gm.entrySet()) {
-            org.json.JSONObject g = new org.json.JSONObject();
-            g.put("name", e.getKey());
-            g.put("channel", e.getValue());
-            groups.put(g);
-        }
-        jlog("LIVE json n=" + CHANNELS.length + " port=" + proxyPort + " winMs=" + TS_WINDOW_MS);
-        return groups.toString();
-    }
-
     @Override
     public String liveContent(String url) throws Exception {
         ensureProxy();
-        if (hostHasTimeshift()) return liveContentJson();
         StringBuilder sb = new StringBuilder("#EXTM3U\n");
         for (int i = 0; i < CHANNELS.length; i++) {
             sb.append("#EXTINF:-1 tvg-id=\"").append(CHANNELS[i][1])
@@ -1114,9 +657,9 @@ public class Ysp extends Spider {
               .append("\" group-title=\"").append(CHANNELS[i][0])
               .append("\" catchup=\"append\" catchup-source=\"?pb=${utc:}\"")
               .append(",").append(CHANNELS[i][1]).append("\n");
-            sb.append(progUrl(i)).append("\n");
+            sb.append(proxyUrl(i)).append("\n");
         }
-        jlog("LIVE list n=" + CHANNELS.length + " port=" + proxyPort + " winMs=" + TS_WINDOW_MS);
+        jlog("LIVE list n=" + CHANNELS.length + " port=" + proxyPort);
         return sb.toString();
     }
 }
