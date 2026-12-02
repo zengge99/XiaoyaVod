@@ -457,6 +457,22 @@ public class Ysp extends Spider {
                 jlog("SEEKREQ " + idx + " t=" + sec);
                 sendHttp(c, out.getBytes("UTF-8"), "application/json; charset=utf-8"); return;
             }
+            if (path.startsWith("pseg/")) {
+                int idx = -1;
+                String ip = path.substring(5);
+                int dot = ip.indexOf('.');
+                if (dot > 0) ip = ip.substring(0, dot);
+                try { idx = Integer.parseInt(ip); } catch (Throwable ignore) {}
+                long t = 0L;
+                String tStr = queryParam(query, "t");
+                if (tStr != null) { try { t = Long.parseLong(tStr); } catch (Throwable ignore) {} }
+                String real = (idx >= 0 && t > 0) ? psegByTime(idx, t) : null;
+                if (real == null) { jlog("PSEG_MISS " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
+                boolean drm = idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]);
+                String loc = "http://127.0.0.1:" + proxyPort + "/abs/" + idx + "/" + (drm ? "1" : "0") + "/" + b64url(real);
+                jlog("PSEG " + idx + " t=" + t + " drm=" + drm);
+                sendRedirect(c, loc); return;
+            }
             if (path.startsWith("live/")) {
                 try {
                     int idx = -1;
@@ -465,9 +481,12 @@ public class Ysp extends Spider {
                     if (dot > 0) ip = ip.substring(0, dot);
                     try { idx = Integer.parseInt(ip); } catch (Throwable ignore) {}
                     long pb = 0L;
+                    long pe = 0L;
                     String sk = null;
                     String pbStr = queryParam(query, "pb");
+                    String peStr = queryParam(query, "pe");
                     String backStr = queryParam(query, "back");
+                    if (peStr != null) { try { pe = Long.parseLong(peStr); } catch (Throwable ignore) {} }
                     if (pbStr != null) {
                         try { pb = Long.parseLong(pbStr); } catch (Throwable ignore) {}
                         if (pb > 0) sk = idx + ":pb:" + pb;
@@ -482,7 +501,8 @@ public class Ysp extends Spider {
                         } catch (Throwable ignore) {}
                     }
                     if (pb > 0 && sk != null) {
-                        String pl = seekPlaylist(idx, sk, pb);
+                        String pl = (pe > pb + 60) ? programPlaylist(idx, pb, pe) : null;
+                        if (pl == null) pl = seekPlaylist(idx, sk, pb);
                         body = (pl != null ? pl : "#EXTM3U\n").getBytes("UTF-8");
                         jlog("SEEK " + idx + " " + sk + " len=" + body.length);
                         sendHttp(c, body, ctype); return;
@@ -512,6 +532,75 @@ public class Ysp extends Spider {
         } catch (Throwable t) {
             try { c.close(); } catch (Throwable ignore) {}
         }
+    }
+
+    private static final Map<String, String> PROG_PL = new java.util.LinkedHashMap<String, String>(8, 0.75f, true) {
+        protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 16; }
+    };
+
+    private static String psegByTime(int idx, long t) {
+        String[] got = fetchSeekPlaylist(idx, t);
+        if (got == null) return null;
+        java.util.List<String[]> segs = parsePlaylist(got[0], got[1]);
+        if (segs.isEmpty()) return null;
+        String best = null;
+        long bestSt = -1;
+        for (int i = 0; i < segs.size(); i++) {
+            String u = segs.get(i)[2];
+            int q = u.indexOf('?');
+            String st = q > 0 ? queryParam(u.substring(q + 1), "starttime") : null;
+            long stv = -1;
+            if (st != null) { try { stv = Long.parseLong(st); } catch (Throwable ignore) {} }
+            if (stv <= 0) continue;
+            if (stv <= t + 3 && stv > bestSt) { bestSt = stv; best = u; }
+        }
+        return best != null ? best : segs.get(0)[2];
+    }
+
+    private static String programPlaylist(int idx, long pb, long pe) {
+        refreshServerTime();
+        long nowSec = System.currentTimeMillis() / 1000 + serverOffsetSec;
+        if (pe > nowSec) pe = nowSec;
+        if (pe - pb < 60) return null;
+        if (pe - pb > 4 * 3600) pe = pb + 4 * 3600;
+        String key = idx + ":" + pb + ":" + pe;
+        synchronized (PROG_PL) { String c0 = PROG_PL.get(key); if (c0 != null) return c0; }
+        double dur = 5.28;
+        String[] w = fetchSeekPlaylist(idx, pb);
+        if (w != null) {
+            java.util.List<String[]> segs = parsePlaylist(w[0], w[1]);
+            double sum = 0; int n = 0;
+            for (int i = 0; i < segs.size(); i++) {
+                try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) { sum += d; n++; } } catch (Throwable ignore) {}
+            }
+            if (n > 0 && sum > 0) dur = sum / n;
+        }
+        if (dur < 2 || dur > 15) dur = 5.28;
+        int count = (int) Math.ceil((pe - pb) / dur);
+        if (count < 1) count = 1;
+        if (count > 5000) count = 5000;
+        StringBuilder sb = new StringBuilder();
+        sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n");
+        sb.append("#EXT-X-TARGETDURATION:").append((long) Math.ceil(dur) + 1).append("\n");
+        sb.append("#EXT-X-MEDIA-SEQUENCE:0\n");
+        for (int k = 0; k < count; k++) {
+            long t = pb + Math.round(k * dur);
+            sb.append("#EXTINF:").append(String.format(java.util.Locale.US, "%.3f", dur)).append(",\n");
+            sb.append("http://127.0.0.1:").append(proxyPort).append("/pseg/").append(idx).append("?t=").append(t).append("\n");
+        }
+        sb.append("#EXT-X-ENDLIST\n");
+        String out = sb.toString();
+        synchronized (PROG_PL) { PROG_PL.put(key, out); }
+        jlog("PROGPL " + idx + " pb=" + pb + " pe=" + pe + " dur=" + dur + " n=" + count);
+        return out;
+    }
+
+    private static void sendRedirect(Socket c, String location) {
+        try {
+            OutputStream os = c.getOutputStream();
+            os.write(("HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nContent-Length: 0\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
+            os.flush(); c.close();
+        } catch (Throwable ignore) {}
     }
 
     private static void sendHttp(Socket c, byte[] body, String ctype) {
@@ -687,7 +776,7 @@ public class Ysp extends Spider {
               .append(",\"tvgId\":\"").append(name).append("\"")
               .append(",\"tvgName\":\"").append(name).append("\"")
               .append(",\"urls\":[\"").append(proxyUrl(i)).append("\"]")
-              .append(",\"catchup\":{\"type\":\"append\",\"source\":\"?pb=${utc:}\"}")
+              .append(",\"catchup\":{\"type\":\"append\",\"source\":\".m3u8?pb=${utc:}&pe=${utcend:}\"}")
               .append(",\"timeshift\":{\"url\":\"http://127.0.0.1:").append(proxyPort)
               .append("/seek/").append(i).append("?time={time}\",\"start\":").append(start)
               .append(",\"window\":").append(TIMESHIFT_WINDOW_MS).append("}}");
