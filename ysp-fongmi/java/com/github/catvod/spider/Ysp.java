@@ -471,12 +471,15 @@ public class Ysp extends Spider {
                 boolean drm = idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]);
                 byte[] praw = fetchUrlBytesRetry(real, 3);
                 if (praw != null && drm) {
+                    int rawScore = tsSyncScore(praw);
                     String name = replaySegName(idx, real);
                     if (name != null && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(name)) {
                         byte[] dec = CctvDrmSegmentDecryptor.INSTANCE.decrypt(praw, name);
                         boolean same = dec == null || dec == praw || (dec.length == praw.length && java.util.Arrays.equals(dec, praw));
-                        if (!same) praw = dec;
-                        jlog("PSEG_DRM " + idx + " name=" + name + " applied=" + (!same));
+                        int decScore = tsSyncScore(dec);
+                        boolean useDec = !same && decScore >= 0 && (rawScore < 0 || decScore >= rawScore);
+                        if (useDec) praw = dec;
+                        jlog("PSEG_DRM " + idx + " name=" + name + " applied=" + useDec + " raw=" + rawScore + " dec=" + decScore);
                     } else jlog("PSEG_DRM_UNSUP " + idx);
                 }
                 if (praw == null) { jlog("PSEG_FAIL " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
@@ -548,23 +551,97 @@ public class Ysp extends Spider {
         protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 16; }
     };
 
-    private static String psegByTime(int idx, long t) {
-        String[] got = fetchSeekPlaylist(idx, t);
-        if (got == null) return null;
-        java.util.List<String[]> segs = parsePlaylist(got[0], got[1]);
-        if (segs.isEmpty()) return null;
-        String best = null;
-        long bestSt = -1;
-        for (int i = 0; i < segs.size(); i++) {
-            String u = segs.get(i)[2];
-            int q = u.indexOf('?');
-            String st = q > 0 ? queryParam(u.substring(q + 1), "starttime") : null;
-            long stv = -1;
-            if (st != null) { try { stv = Long.parseLong(st); } catch (Throwable ignore) {} }
-            if (stv <= 0) continue;
-            if (stv <= t + 3 && stv > bestSt) { bestSt = stv; best = u; }
+    private static final Object SEG_LOCK = new Object();
+    private static final java.util.Map<String, java.util.List<String[]>> SEG_CACHE = new java.util.HashMap<String, java.util.List<String[]>>();
+    private static final java.util.Map<String, Long> SEG_LASTST = new java.util.HashMap<String, Long>();
+
+    private static long stOf(String[] seg) {
+        if (seg == null || seg.length < 1) return -1L;
+        try { return Long.parseLong(seg[0]); } catch (Throwable t) { return -1L; }
+    }
+
+    private static long starttimeOf(String url) {
+        if (url == null) return -1L;
+        int q = url.indexOf('?');
+        if (q < 0) return -1L;
+        String st = queryParam(url.substring(q + 1), "starttime");
+        if (st == null) return -1L;
+        try { return Long.parseLong(st); } catch (Throwable t) { return -1L; }
+    }
+
+    private static int tsSyncScore(byte[] b) {
+        if (b == null || b.length < 188 * 3) return -1;
+        int total = Math.min(b.length / 188, 60);
+        if (total <= 0) return -1;
+        int ok = 0;
+        for (int i = 0; i < total; i++) if (b[i * 188] == 0x47) ok++;
+        return ok * 100 / total;
+    }
+
+    private static void dropSegCache(int idx) {
+        synchronized (SEG_LOCK) { SEG_CACHE.remove("s" + idx); }
+    }
+
+    private static java.util.List<String[]> segList(int idx, long t) {
+        String key = "s" + idx;
+        synchronized (SEG_LOCK) {
+            java.util.List<String[]> cur = SEG_CACHE.get(key);
+            if (cur != null && !cur.isEmpty()) {
+                long lo = stOf(cur.get(0));
+                long hi = stOf(cur.get(cur.size() - 1));
+                if (t >= lo - 5 && t <= hi + 40) return cur;
+            }
         }
-        return best != null ? best : segs.get(0)[2];
+        String[] w = fetchSeekPlaylist(idx, t);
+        if (w == null) return null;
+        java.util.List<String[]> raw = parsePlaylist(w[0], w[1]);
+        java.util.List<String[]> ok = new java.util.ArrayList<String[]>();
+        for (int i = 0; i < raw.size(); i++) {
+            long st = starttimeOf(raw.get(i)[2]);
+            if (st > 0) ok.add(new String[]{ String.valueOf(st), raw.get(i)[1], raw.get(i)[2] });
+        }
+        if (ok.isEmpty()) return null;
+        for (int i = 1; i < ok.size(); i++) {
+            String[] v = ok.get(i);
+            long vs = stOf(v);
+            int j = i - 1;
+            while (j >= 0 && stOf(ok.get(j)) > vs) { ok.set(j + 1, ok.get(j)); j--; }
+            ok.set(j + 1, v);
+        }
+        synchronized (SEG_LOCK) { SEG_CACHE.put(key, ok); }
+        long d0 = ok.size() > 1 ? stOf(ok.get(1)) - stOf(ok.get(0)) : -1;
+        jlog("PLSEG " + idx + " t=" + t + " n=" + ok.size() + " first=" + stOf(ok.get(0))
+            + " last=" + stOf(ok.get(ok.size() - 1)) + " d0=" + d0);
+        return ok;
+    }
+
+    private static String psegByTime(int idx, long t) {
+        String key = "s" + idx;
+        java.util.List<String[]> segs = segList(idx, t);
+        if (segs == null || segs.isEmpty()) return null;
+        long lastSt;
+        synchronized (SEG_LOCK) { Long v = SEG_LASTST.get(key); lastSt = v == null ? -1L : v.longValue(); }
+        int best = -1;
+        long bestSt = -1L;
+        for (int i = 0; i < segs.size(); i++) {
+            long st = stOf(segs.get(i));
+            if (st <= t + 2 && st > bestSt) { bestSt = st; best = i; }
+        }
+        if (best < 0) { best = 0; bestSt = stOf(segs.get(0)); }
+        if (bestSt == lastSt && t > bestSt + 2) {
+            dropSegCache(idx);
+            segs = segList(idx, t);
+            if (segs == null || segs.isEmpty()) return null;
+            best = -1; bestSt = -1L;
+            for (int i = 0; i < segs.size(); i++) {
+                long st = stOf(segs.get(i));
+                if (st <= t + 2 && st > bestSt) { bestSt = st; best = i; }
+            }
+            if (best < 0) { best = 0; bestSt = stOf(segs.get(0)); }
+        }
+        synchronized (SEG_LOCK) { SEG_LASTST.put(key, Long.valueOf(bestSt)); }
+        jlog("PSEG_PICK " + idx + " t=" + t + " st=" + bestSt + " gap=" + (t - bestSt) + " i=" + best + "/" + segs.size());
+        return segs.get(best)[2];
     }
 
     private static String programPlaylist(int idx, long pb, long pe) {
@@ -579,11 +656,14 @@ public class Ysp extends Spider {
         String[] w = fetchSeekPlaylist(idx, pb);
         if (w != null) {
             java.util.List<String[]> segs = parsePlaylist(w[0], w[1]);
-            double sum = 0; int n = 0;
+            java.util.List<Double> ds = new java.util.ArrayList<Double>();
             for (int i = 0; i < segs.size(); i++) {
-                try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) { sum += d; n++; } } catch (Throwable ignore) {}
+                try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) {}
             }
-            if (n > 0 && sum > 0) dur = sum / n;
+            if (!ds.isEmpty()) {
+                java.util.Collections.sort(ds);
+                dur = ds.get(ds.size() / 2).doubleValue();
+            }
         }
         if (dur < 2 || dur > 15) dur = 5.28;
         int count = (int) Math.floor((pe - pb) / dur);
