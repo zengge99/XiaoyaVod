@@ -42,7 +42,7 @@ public class Ysp extends Spider {
     private static volatile ServerSocket proxyServer = null;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
-    private static final String SO_VER = "20261203c";
+    private static final String SO_VER = "20261203d";
     private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
     private static volatile long lastServerOkMs = 0;
@@ -150,7 +150,13 @@ public class Ysp extends Spider {
                 jlog("FETCH_SHORT " + bos.size() + "/" + exp + " " + u.substring(u.lastIndexOf('/')+1));
                 return null;
             }
-            return bos.toByteArray();
+            byte[] got = bos.toByteArray();
+            String low = u.toLowerCase();
+            if (low.indexOf(".ts") >= 0 && !tsOk(got)) {
+                jlog("TSBAD n=" + got.length + " " + u.substring(u.lastIndexOf('/')+1));
+                return null;
+            }
+            return got;
         } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             jlog("FETCH_ERR=" + t);
             return null;
@@ -232,6 +238,15 @@ public class Ysp extends Spider {
         if (n == 2) return 120000L;
         if (n == 3) return 240000L;
         return 600000L;
+    }
+
+    private static boolean tsOk(byte[] b) {
+        if (b == null || b.length < 188 || b.length % 188 != 0) return false;
+        if (b[0] != 0x47) return false;
+        int last = b.length - 188;
+        if (b[last] != 0x47) return false;
+        int mid = (b.length / 376) * 188;
+        return b[mid] == 0x47;
     }
 
     private static byte[] fetchUrlBytesRetry(String u, int tries) {
@@ -467,7 +482,7 @@ public class Ysp extends Spider {
                 if (seg == null) { jlog("SEG_MISS " + idx + " s=" + seq + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
                 boolean drm = cs.isDrm() || (idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]));
                 jlog("SEG " + idx + " s=" + seq + " -> " + seg.seq + "@" + seg.pdt + " drm=" + drm);
-                byte[] raw = fetchUrlBytesRetry(seg.url, 3);
+                byte[] raw = fetchUrlBytesRetry(seg.url, 4);
                 if (raw != null && drm) {
                     String name = replaySegName(idx, seg.url, seg.pdt);
                     try {
@@ -482,7 +497,7 @@ public class Ysp extends Spider {
                         jlog("SEG_DRM_ERR " + idx + " name=" + name + " " + te);
                     }
                 }
-                if (raw == null) { jlog("SEG_FAIL " + idx + " " + seg.url); sendHttp(c, new byte[0], "video/mp2t"); return; }
+                if (raw == null) { jlog("SEG_FAIL " + idx + " s=" + seq + " " + seg.url.substring(seg.url.lastIndexOf('/')+1)); sendHttpCode(c, 503, new byte[0], "video/mp2t"); return; }
                 sendHttp(c, raw, "video/mp2t"); return;
             }
             if (path.startsWith("live/")) {
@@ -558,6 +573,14 @@ public class Ysp extends Spider {
             OutputStream os = c.getOutputStream();
             os.write(("HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nContent-Length: 0\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
             os.flush(); c.close();
+        } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
+    }
+
+    private static void sendHttpCode(Socket c, int code, byte[] body, String ctype) {
+        try {
+            OutputStream os = c.getOutputStream();
+            os.write(("HTTP/1.1 " + code + " X\r\nContent-Type: " + ctype + "\r\nContent-Length: " + body.length + "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
+            os.write(body); os.flush(); c.close();
         } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
     }
 
