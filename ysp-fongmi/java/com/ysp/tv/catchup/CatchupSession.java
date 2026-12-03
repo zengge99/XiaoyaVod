@@ -111,7 +111,6 @@ public final class CatchupSession {
         for (long i = 0; i < m; i++) {
             long seq = s0 + i;
             long t = origin + Math.round(i * dur);
-            sb.append("#EXT-X-PROGRAM-DATE-TIME:").append(fmtPdt(t)).append("\n");
             sb.append("#EXTINF:").append(String.format(Locale.US, "%.3f", dur)).append(",\n");
             sb.append(base).append("seg/").append(idx)
               .append("?s=").append(seq).append("&t=").append(t)

@@ -42,7 +42,7 @@ public class Ysp extends Spider {
     private static volatile ServerSocket proxyServer = null;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
-    private static final String SO_VER = "20261203a";
+    private static final String SO_VER = "20261203b";
     private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
     private static volatile long lastServerOkMs = 0;
@@ -356,10 +356,14 @@ public class Ysp extends Spider {
         jlog("WIN_FAIL " + idx + " n=" + n + " cd=" + (cd / 1000) + "s");
     }
 
-    /** DRM 分片名：<cnlid>_dlna-<真实分片起点秒>.ts */
-    private static String replaySegName(int idx, long segStart) {
-        if (idx < 0 || idx >= CHANNELS.length) return null;
-        String sid = CHANNELS[idx][2];
+    /** DRM 分片名：<sid>_dlna-<真实分片起点秒>.ts（sid 取分片 URL 的 sid 参数，回退频道 cnlid） */
+    private static String replaySegName(int idx, String url, long segStart) {
+        String sid = null;
+        if (url != null) {
+            int q = url.indexOf('?');
+            if (q >= 0) sid = queryParam(url.substring(q + 1), "sid");
+        }
+        if ((sid == null || sid.length() < 8) && idx >= 0 && idx < CHANNELS.length) sid = CHANNELS[idx][2];
         if (sid == null || sid.length() < 8 || segStart <= 0) return null;
         return sid + "_dlna-" + segStart + ".ts";
     }
@@ -458,13 +462,18 @@ public class Ysp extends Spider {
                 jlog("SEG " + idx + " s=" + seq + " -> " + seg.seq + "@" + seg.pdt + " drm=" + drm);
                 byte[] raw = fetchUrlBytesRetry(seg.url, 3);
                 if (raw != null && drm) {
-                    String name = replaySegName(idx, seg.pdt);
-                    if (name != null && YspDrm.INSTANCE.supportsSegmentName(name)) {
-                        byte[] dec = YspDrm.INSTANCE.decrypt(raw, name);
-                        boolean same = dec == null || dec == raw || (dec.length == raw.length && java.util.Arrays.equals(dec, raw));
-                        if (!same) raw = dec;
-                        jlog("SEG_DRM " + idx + " name=" + name + " applied=" + (!same) + " n=" + raw.length);
-                    } else jlog("SEG_DRM_UNSUP " + idx + " name=" + name);
+                    String name = replaySegName(idx, seg.url, seg.pdt);
+                    try {
+                        if (name != null && YspDrm.INSTANCE.supportsSegmentName(name)) {
+                            byte[] dec = YspDrm.INSTANCE.decrypt(raw, name);
+                            boolean same = dec == null || dec == raw || (dec.length == raw.length && java.util.Arrays.equals(dec, raw));
+                            if (!same) raw = dec;
+                            jlog("SEG_DRM " + idx + " name=" + name + " applied=" + (!same) + " n=" + raw.length);
+                        } else jlog("SEG_DRM_UNSUP " + idx + " name=" + name);
+                    } catch (Throwable te) {
+                        if (te instanceof VirtualMachineError || te instanceof ThreadDeath) throw (Error) te;
+                        jlog("SEG_DRM_ERR " + idx + " name=" + name + " " + te);
+                    }
                 }
                 if (raw == null) { jlog("SEG_FAIL " + idx + " " + seg.url); sendHttp(c, new byte[0], "video/mp2t"); return; }
                 sendHttp(c, raw, "video/mp2t"); return;

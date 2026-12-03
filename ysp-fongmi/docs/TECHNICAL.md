@@ -101,6 +101,6 @@ FongMi 的 iJK 内核只认 NONE/AES-128/SAMPLE-AES 系列，不认国密 SM4-CB
 
 ## 7. 交付形态
 
-- `ysp_spider.jar`：含 v7/arm64 两套 so + classes.dex + SM4 解密 dex + 启动优化，md5 `307a96181f47ce2d47c49aa9e2526760`（v20261203a，回看/时移重写）
+- `ysp_spider.jar`：含 v7/arm64 两套 so + classes.dex + SM4 解密 dex + 启动优化，md5 `bade180add0e7556f73696f185f401e9`（v20261203b，回看/时移重写 + ExoPlayer PDT 崩溃修复）
 - `config/config_local.json`：本地导入；`config/config_url.json`：网络导入
 - 全部源码、so、构建脚本都在本目录，可完整重建（不再需要 prebuilt dex / smali）
