@@ -188,6 +188,13 @@ public class Ysp extends Spider {
         } catch (Throwable t) { jlog("FRESH_ERR " + t); return null; }
     }
 
+    private static long backoffMs(int n) {
+        if (n <= 1) return 60000L;
+        if (n == 2) return 120000L;
+        if (n == 3) return 240000L;
+        return 600000L;
+    }
+
     private static byte[] fetchUrlBytesRetry(String u, int tries) {
         for (int i = 0; i < tries; i++) {
             byte[] b = fetchUrlBytes(u);
@@ -248,6 +255,11 @@ public class Ysp extends Spider {
 
     private static String[] fetchSeekPlaylist(int idx, long pb) {
         String pk = idx + ":" + pb;
+        int ci = (idx >= 0 ? idx : 0) & 63;
+        synchronized (PU_FAIL) {
+            long until = PU_FAIL_CH[ci];
+            if (until > System.currentTimeMillis()) return null;
+        }
         synchronized (PU_FAIL) {
             Long fms = PU_FAIL.get(pk);
             if (fms != null) {
@@ -270,10 +282,19 @@ public class Ysp extends Spider {
         if (pu == null) {
             pu = freshPlayurl(idx, pb);
             if (pu == null) {
-                synchronized (PU_FAIL) { PU_FAIL.put(pk, Long.valueOf(System.currentTimeMillis())); }
+                long now2 = System.currentTimeMillis();
+                synchronized (PU_FAIL) {
+                    PU_FAIL.put(pk, Long.valueOf(now2));
+                    int n = PU_FAIL_N[ci];
+                    long prev = PU_FAIL_CH[ci] - (long) backoffMs(n);
+                    if (prev > 0 && now2 - prev < 300000L) n = Math.min(n + 1, 4); else n = 1;
+                    PU_FAIL_N[ci] = n;
+                    PU_FAIL_CH[ci] = now2 + backoffMs(n);
+                    jlog("PU_FAILSET " + idx + " pb=" + pb + " n=" + n + " backoff=" + (backoffMs(n) / 1000) + "s");
+                }
                 return null;
             }
-            synchronized (PU_FAIL) { PU_FAIL.remove(pk); }
+            synchronized (PU_FAIL) { PU_FAIL.remove(pk); PU_FAIL_CH[ci] = 0L; PU_FAIL_N[ci] = 0; }
             synchronized (SEEK_PU) { SEEK_PU.put(pk, pu); SEEK_PU_MS.put(pk, Long.valueOf(nowMs)); }
             jlog("PU_NEW " + CHANNELS[idx][1] + " pb=" + pb);
         } else {
@@ -284,10 +305,19 @@ public class Ysp extends Spider {
             synchronized (SEEK_PU) { SEEK_PU.remove(pk); SEEK_PU_MS.remove(pk); }
             pu = freshPlayurl(idx, pb);
             if (pu == null) {
-                synchronized (PU_FAIL) { PU_FAIL.put(pk, Long.valueOf(System.currentTimeMillis())); }
+                long now2 = System.currentTimeMillis();
+                synchronized (PU_FAIL) {
+                    PU_FAIL.put(pk, Long.valueOf(now2));
+                    int n = PU_FAIL_N[ci];
+                    long prev = PU_FAIL_CH[ci] - (long) backoffMs(n);
+                    if (prev > 0 && now2 - prev < 300000L) n = Math.min(n + 1, 4); else n = 1;
+                    PU_FAIL_N[ci] = n;
+                    PU_FAIL_CH[ci] = now2 + backoffMs(n);
+                    jlog("PU_FAILSET " + idx + " pb=" + pb + " n=" + n + " backoff=" + (backoffMs(n) / 1000) + "s");
+                }
                 return null;
             }
-            synchronized (PU_FAIL) { PU_FAIL.remove(pk); }
+            synchronized (PU_FAIL) { PU_FAIL.remove(pk); PU_FAIL_CH[ci] = 0L; PU_FAIL_N[ci] = 0; }
             synchronized (SEEK_PU) { SEEK_PU.put(pk, pu); SEEK_PU_MS.put(pk, Long.valueOf(System.currentTimeMillis())); }
             jlog("PU_REFRESH " + CHANNELS[idx][1] + " pb=" + pb);
             b = fetchUrlBytesRetry(pu, 2);
@@ -702,6 +732,9 @@ public class Ysp extends Spider {
     private static final long SEEK_PU_TTL_MS = 600000L;
     private static final java.util.Map<String, Long> PU_FAIL = new java.util.HashMap<String, Long>();
     private static final long PU_FAIL_TTL_MS = 30000L;
+    private static final long[] PU_FAIL_CH = new long[64];
+    private static final int[] PU_FAIL_N = new int[64];
+    private static final long PU_FAIL_LAST = 0L;
 
     private static long stOf(String[] seg) {
         if (seg == null || seg.length < 1) return -1L;
