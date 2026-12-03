@@ -12,7 +12,7 @@ D8="${ANDROID_HOME}/build-tools/34.0.0/d8"
 
 echo "=== 1. 编译 Java（全部源码，不再依赖 prebuilt dex） ==="
 rm -rf build/yclass && mkdir -p build/yclass
-javac -encoding UTF-8 -source 8 -target 8 -nowarn -cp "$ANDROID_JAR" -d build/yclass \
+javac -encoding UTF-8 -source 8 -target 8 -nowarn -bootclasspath "$ANDROID_JAR" -d build/yclass \
   stubs/com/github/catvod/crawler/Spider.java \
   $(find java -name '*.java')
 
@@ -22,7 +22,7 @@ rm -rf build/finaldex && mkdir -p build/finaldex
 # 编进 dex，在宿主 Spider 为 15 虚方法的版本上 ART 会抛 IncompatibleClassChangeError
 # (hazardous class change, virtual method count off: 12 vs 15)。运行期直接用宿主�� Spider。
 find build/yclass -name '*.class' ! -name 'Spider.class' > build/classes.txt
-"$D8" --output build/finaldex/ --min-api 21 $(cat build/classes.txt)
+"$D8" --output build/finaldex/ --min-api 21 --lib "$ANDROID_JAR" $(cat build/classes.txt)
 
 echo "=== 3. 打包 jar（含 v7/arm64 两套 so） ==="
 rm -rf build/jarout && mkdir -p build/jarout/lib/armeabi-v7a build/jarout/lib/arm64-v8a

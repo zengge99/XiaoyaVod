@@ -24,18 +24,13 @@ public class FakeContext extends ContextWrapper {
         return this;
     }
 
-    @Override // android.content.ContextWrapper
-    public Context getBaseContext() {
-        return this;
-    }
-
     @Override // android.content.ContextWrapper, android.content.Context
     public ApplicationInfo getApplicationInfo() {
-        ApplicationInfo applicationInfo = super.getApplicationInfo();
-        if (applicationInfo != null) {
-            applicationInfo.packageName = OFF;
-        }
-        return applicationInfo;
+        ApplicationInfo src = super.getApplicationInfo();
+        if (src == null) return null;
+        ApplicationInfo copy = new ApplicationInfo(src);
+        copy.packageName = OFF;
+        return copy;
     }
 
     @Override // android.content.ContextWrapper, android.content.Context

@@ -12,7 +12,7 @@ public class VsUtils {
         }
         try {
             return CompressUtil.uncompress(i, bArr);
-        } catch (Throwable th) {
+        } catch (Throwable th) { if (th instanceof VirtualMachineError || th instanceof ThreadDeath) throw (Error) th;
             Log.e("VsUtils", "unzipDatas failed type=" + i, th);
             return null;
         }
@@ -24,7 +24,7 @@ public class VsUtils {
         }
         try {
             return CompressUtil.compress(i, bArr);
-        } catch (Throwable th) {
+        } catch (Throwable th) { if (th instanceof VirtualMachineError || th instanceof ThreadDeath) throw (Error) th;
             Log.e("VsUtils", "zipDatas failed type=" + i, th);
             return null;
         }

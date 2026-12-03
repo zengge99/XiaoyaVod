@@ -15,7 +15,7 @@ Write-Host "=== 1. 编译 Java（JDK 11, source/target 8） ==="
 Remove-Item -Recurse -Force build\yclass -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path build\yclass | Out-Null
 $sources = Get-ChildItem "java" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
-& javac -encoding UTF-8 -source 8 -target 8 -nowarn -cp "$ANDROID_JAR" -d build\yclass `
+& javac -encoding UTF-8 -source 8 -target 8 -nowarn -bootclasspath "$ANDROID_JAR" -d build\yclass `
   "stubs\com\github\catvod\crawler\Spider.java" $sources
 if ($LASTEXITCODE -ne 0) { throw "javac 失败" }
 
@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Force -Path build\finaldex | Out-Null
 $classes = Get-ChildItem "build\yclass" -Recurse -Filter *.class |
   Where-Object { $_.Name -ne "Spider.class" } | ForEach-Object { $_.FullName }
 # 不要打包 Spider.class：stub 仅用于 javac 编译期
-& $D8 --output build\finaldex\ --min-api 21 $classes
+& $D8 --output build\finaldex\ --min-api 21 --lib "$ANDROID_JAR" $classes
 if ($LASTEXITCODE -ne 0) { throw "d8 失败" }
 
 Write-Host "=== 3. 打包 jar（7z store, 含 v7/arm64 so） ==="

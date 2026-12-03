@@ -33,7 +33,7 @@ public class CKeyFacade {
         try {
             mBsGuid = str;
             return new String(GenCKey(j, Integer.parseInt(str4), str3, str2, getfd(str5), mVsKey, str, mGuid, iArr, i, str6, ""), StandardCharsets.UTF_8);
-        } catch (Throwable th) {
+        } catch (Throwable th) { if (th instanceof VirtualMachineError || th instanceof ThreadDeath) throw (Error) th;
             Log.e("CKeyFacade", "getCKey failed", th);
             return "";
         }

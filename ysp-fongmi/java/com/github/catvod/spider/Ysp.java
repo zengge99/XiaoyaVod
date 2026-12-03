@@ -39,7 +39,8 @@ public class Ysp extends Spider {
     private static final String SO_VER = "20261130a";
     private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
-    private static volatile long lastServerFetchMs = 0;
+    private static volatile long lastServerOkMs = 0;
+    private static volatile long lastServerTryMs = 0;
     private static final String[] ENC_CNLID = {"2027248701","2027248801","2027248901","2027249001","2027249401","2029810301"};
 
     // ===== 时移/回放（playbacktime + 滚动窗口） =====
@@ -56,14 +57,18 @@ public class Ysp extends Spider {
     }
 
     private static String readFile(File f) {
+        java.io.FileInputStream in = null;
         try {
-            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            in = new java.io.FileInputStream(f);
             ByteArrayOutputStream b = new ByteArrayOutputStream();
             byte[] buf = new byte[8192]; int n;
             while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
-            in.close();
             return new String(b.toByteArray(), "UTF-8");
-        } catch (Throwable t) { return null; }
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
+            return null;
+        } finally {
+            if (in != null) { try { in.close(); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
+        }
     }
 
     public static native void installCmdHook(String pkg);
@@ -71,14 +76,14 @@ public class Ysp extends Spider {
     private static synchronized void ensureProxy() {
         if (proxyStarted) return;
         InetAddress loop = null;
-        try { loop = InetAddress.getByName("127.0.0.1"); } catch (Throwable ignore) {}
+        try { loop = InetAddress.getByName("127.0.0.1"); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
         ServerSocket srv = null;
         for (int i = 0; i < PORT_TRIES && srv == null; i++) {
-            try { srv = new ServerSocket(PREFERRED_PORT + i, 8, loop); } catch (Throwable ignore) {}
+            try { srv = new ServerSocket(PREFERRED_PORT + i, 8, loop); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
         }
         if (srv == null) {
             try { srv = new ServerSocket(0, 8, loop); }
-            catch (Throwable t) { jlog("PROXY_FAIL " + t); return; }
+            catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("PROXY_FAIL " + t); return; }
         }
         proxyServer = srv;
         proxyPort = srv.getLocalPort();
@@ -91,13 +96,17 @@ public class Ysp extends Spider {
         private final ServerSocket srv;
         ProxyAccept(ServerSocket s) { this.srv = s; }
         public void run() {
-            while (true) {
+            while (!srv.isClosed()) {
                 try {
                     Socket c = srv.accept();
                     Thread t = new Thread(new ClientHandler(c), "ysp-proxy-h");
                     t.setDaemon(true);
                     t.start();
-                } catch (Throwable ignore) {}
+                } catch (Throwable e) {
+                    if (e instanceof VirtualMachineError || e instanceof ThreadDeath) throw (Error) e;
+                    if (srv.isClosed()) return;
+                    try { Thread.sleep(200L); } catch (InterruptedException ie) { return; }
+                }
             }
         }
     }
@@ -109,27 +118,35 @@ public class Ysp extends Spider {
     }
 
     private static byte[] fetchUrlBytes(String u) {
+        java.net.HttpURLConnection c = null;
+        java.io.InputStream is = null;
         try {
-            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+            c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
             c.setRequestProperty("User-Agent", "qqlive");
             c.setRequestProperty("Referer", "https://www.yangshipin.cn/");
             c.setConnectTimeout(8000); c.setReadTimeout(8000);
             int code = c.getResponseCode();
-            if (code >= 400) { jlog("FETCH_HTTP " + code + " " + u.substring(u.lastIndexOf('/')+1)); c.disconnect(); return null; }
-            java.io.InputStream is = c.getInputStream();
+            if (code >= 400) { jlog("FETCH_HTTP " + code + " " + u.substring(u.lastIndexOf('/')+1)); return null; }
+            is = c.getInputStream();
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[16384]; int r;
             while ((r = is.read(buf)) > 0) bos.write(buf, 0, r);
-            is.close(); c.disconnect();
             return bos.toByteArray();
-        } catch (Throwable t) { jlog("FETCH_ERR=" + t); return null; }
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
+            jlog("FETCH_ERR=" + t);
+            return null;
+        } finally {
+            if (is != null) { try { is.close(); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
+            if (c != null) { try { c.disconnect(); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
+        }
     }
 
     private static void refreshServerTime() {
         try {
             long nowMs = System.currentTimeMillis();
-            if (lastServerFetchMs > 0 && nowMs - lastServerFetchMs < 300000) return;
-            lastServerFetchMs = nowMs;
+            if (lastServerOkMs > 0 && nowMs - lastServerOkMs < 300000) return;
+            if (nowMs - lastServerTryMs < 15000) return;
+            lastServerTryMs = nowMs;
             long local = nowMs / 1000;
             String u = "https://playvv.ysp.cctv.cn/checktime?otype=ojson&guid=" + CKey.INSTANCE.getGUID()
                 + "&randnum=" + String.format(java.util.Locale.US, "%.16f", Math.random());
@@ -138,8 +155,11 @@ public class Ysp extends Spider {
             String body = bar >= 0 ? resp.substring(bar + 1) : resp;
             JSONObject jo = new JSONObject(body);
             long t = jo.optLong("t", 0);
-            if (t > 0) { serverOffsetSec = t - local; jlog("CHECKTIME offset=" + serverOffsetSec + " t=" + t); }
-        } catch (Throwable t) { jlog("CHECKTIME_ERR " + t); }
+            if (t > 0) { serverOffsetSec = t - local; lastServerOkMs = nowMs; jlog("CHECKTIME offset=" + serverOffsetSec + " t=" + t); }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
+            jlog("CHECKTIME_ERR " + t);
+        }
     }
 
     private static String applyRevoi(String pu, JSONObject jo) {
@@ -154,7 +174,7 @@ public class Ysp extends Spider {
             String out = pu + sep + "revoi=" + rv + "&encrypt=0";
             jlog("REVOI ok len=" + rv.length() + " dlna=" + pu.contains("_dlna"));
             return out;
-        } catch (Throwable t) { jlog("REVOI_ERR " + t); return pu; }
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("REVOI_ERR " + t); return pu; }
     }
 
     private static String freshPlayurl(int idx) { return freshPlayurl(idx, 0L); }
@@ -182,10 +202,10 @@ public class Ysp extends Spider {
             if (!pu.startsWith("http")) return null;
             pu = applyRevoi(pu, jo);
             String host = "";
-            try { host = new java.net.URL(pu).getHost(); } catch (Throwable ignore) {}
+            try { host = new java.net.URL(pu).getHost(); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
             jlog("FRESH_PU " + ch[1] + " pb=" + playbacktime + " host=" + host + " len=" + pu.length());
             return pu;
-        } catch (Throwable t) { jlog("FRESH_ERR " + t); return null; }
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("FRESH_ERR " + t); return null; }
     }
 
     private static long backoffMs(int n) {
@@ -199,13 +219,13 @@ public class Ysp extends Spider {
         for (int i = 0; i < tries; i++) {
             byte[] b = fetchUrlBytes(u);
             if (b != null && b.length > 0) return b;
-            try { Thread.sleep(250); } catch (Throwable ignore) {}
+            try { Thread.sleep(250); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
         }
         return null;
     }
 
     private static String resolveUrl(String base, String rel) {
-        try { return new java.net.URI(base).resolve(rel).toString(); } catch (Throwable t) { return rel; }
+        try { return new java.net.URI(base).resolve(rel).toString(); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; return rel; }
     }
 
     private static java.util.List<String[]> parsePlaylist(String text, String base) {
@@ -216,7 +236,7 @@ public class Ysp extends Spider {
         for (int i = 0; i < lines.length; i++) {
             String ln = lines[i].trim();
             if (ln.startsWith("#EXTINF:")) {
-                try { dur = Double.parseDouble(ln.substring(8).split(",")[0].trim()); } catch (Throwable t) { dur = 6.0; }
+                try { dur = Double.parseDouble(ln.substring(8).split(",")[0].trim()); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; dur = 6.0; }
             } else if (ln.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) {
                 pdt = ln.substring(25);
             } else if (ln.length() > 0 && !ln.startsWith("#")) {
@@ -356,15 +376,23 @@ public class Ysp extends Spider {
             st = new SeekState(startPb);
             SEEK_MAP.put(key, st);
             while (SEEK_MAP.size() > 8) {
-                java.util.Iterator<String> it = SEEK_MAP.keySet().iterator();
-                if (!it.hasNext()) break;
-                it.next();
-                it.remove();
+                String oldest = null;
+                long oms = Long.MAX_VALUE;
+                for (java.util.Map.Entry<String, SeekState> e : SEEK_MAP.entrySet()) {
+                    if (e.getValue().startedMs < oms) { oms = e.getValue().startedMs; oldest = e.getKey(); }
+                }
+                if (oldest == null) break;
+                SEEK_MAP.remove(oldest);
             }
         }
-        long nowMs = System.currentTimeMillis();
-        if (st.segs.isEmpty() || nowMs - st.lastFetchMs >= SEEK_REFETCH_MS) {
-            st.lastFetchMs = nowMs;
+        boolean needFetch;
+        synchronized (st) {
+            long nowMs0 = System.currentTimeMillis();
+            needFetch = st.segs.isEmpty() || nowMs0 - st.lastFetchMs >= SEEK_REFETCH_MS;
+            if (needFetch) st.lastFetchMs = nowMs0;
+        }
+        if (needFetch) {
+            long nowMs = System.currentTimeMillis();
             long elapsed = (nowMs - st.startedMs) / 1000;
             long pb = startPb + elapsed;
             long edge = nowMs / 1000 + serverOffsetSec - SEEK_LAG_SEC;
@@ -397,7 +425,7 @@ public class Ysp extends Spider {
             int from = Math.max(0, all.size() - SEEK_PLAYLIST_SEGS);
             double target = 4.0;
             for (int i = from; i < all.size(); i++) {
-                try { target = Math.max(target, Double.parseDouble(all.get(i)[1])); } catch (Throwable t) {}
+                try { target = Math.max(target, Double.parseDouble(all.get(i)[1])); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;}
             }
             StringBuilder sb = new StringBuilder();
             sb.append("#EXTM3U\n#EXT-X-VERSION:3\n");
@@ -468,7 +496,7 @@ public class Ysp extends Spider {
                 boolean drm = false;
                 int idx = -1;
                 if (p1 > 0 && p2 > p1) {
-                    try { idx = Integer.parseInt(rest.substring(0, p1)); } catch (Throwable ignore) {}
+                    try { idx = Integer.parseInt(rest.substring(0, p1)); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                     drm = "1".equals(rest.substring(p1 + 1, p2));
                     au = unb64url(rest.substring(p2 + 1));
                 } else au = unb64url(rest);
@@ -491,7 +519,7 @@ public class Ysp extends Spider {
                     String rest = path.substring(3);
                     int s1 = rest.indexOf('/');
                     int idx = -1;
-                    try { idx = Integer.parseInt(s1 >= 0 ? rest.substring(0, s1) : rest); } catch (Throwable ignore) {}
+                    try { idx = Integer.parseInt(s1 >= 0 ? rest.substring(0, s1) : rest); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                     String tsName = s1 >= 0 ? rest.substring(s1 + 1) : "";
                     String[] md = m3u8AndDir(idx, false);
                     if (md != null) {
@@ -502,22 +530,23 @@ public class Ysp extends Spider {
                             if (md != null) { realTs = md[1] + tsName; raw = fetchUrlBytes(realTs); }
                         }
                         if (raw != null) {
-                            boolean plain = tsName.contains("_dlna") || (md != null && md[2] != null && md[2].contains("encrypt=0"));
+                            boolean plain = tsName.contains("_dlna") || (md != null && md[2] != null && md[2].contains("encrypt=0"))
+                                    || (md != null && !md[0].contains("#EXT-X-KEY:METHOD=SM4"));
                             boolean sup = !plain && YspDrm.INSTANCE.supportsSegmentName(tsName);
                             byte[] dec = sup ? YspDrm.INSTANCE.decrypt(raw, tsName) : null;
                             if (sup && dec != null) body = dec; else body = raw;
                             jlog("TS " + idx + " " + tsName + " plain=" + plain + " sup=" + sup + " n=" + body.length);
                         } else body = new byte[0];
                     } else body = new byte[0];
-                } catch (Throwable t) { jlog("TSERR=" + t); body = new byte[0]; }
+                } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("TSERR=" + t); body = new byte[0]; }
                 sendHttp(c, body, "video/mp2t"); return;
             }
             if (path.startsWith("seek/")) {
                 int idx = -1;
-                try { idx = Integer.parseInt(path.substring(5)); } catch (Throwable ignore) {}
+                try { idx = Integer.parseInt(path.substring(5)); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                 long tms = 0L;
                 String tStr = queryParam(query, "time");
-                if (tStr != null) { try { tms = Long.parseLong(tStr); } catch (Throwable ignore) {} }
+                if (tStr != null) { try { tms = Long.parseLong(tStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                 if (tms <= 0L) tms = System.currentTimeMillis();
                 refreshServerTime();
                 long sec = tms / 1000L;
@@ -533,45 +562,47 @@ public class Ysp extends Spider {
                 String ip = path.substring(5);
                 int dot = ip.indexOf('.');
                 if (dot > 0) ip = ip.substring(0, dot);
-                try { idx = Integer.parseInt(ip); } catch (Throwable ignore) {}
+                try { idx = Integer.parseInt(ip); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                 long t = 0L;
-                YspDrm.PREFIX = 32; YspDrm.TRIM = 0; YspDrm.TYPES = 0; YspDrm.MODE = 0; YspDrm.GAP = 0;
+                YspDrm.Params prm = new YspDrm.Params();
                 String pxStr = queryParam(query, "px");
-                if (pxStr != null) { try { YspDrm.PREFIX = Integer.parseInt(pxStr); } catch (Throwable ignore) {} }
+                if (pxStr != null) { try { prm.prefix = Integer.parseInt(pxStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                 String trStr = queryParam(query, "tr");
-                if (trStr != null) { try { YspDrm.TRIM = Integer.parseInt(trStr); } catch (Throwable ignore) {} }
+                if (trStr != null) { try { prm.trim = Integer.parseInt(trStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                 String gpStr = queryParam(query, "gp");
-                if (gpStr != null) { try { YspDrm.GAP = Integer.parseInt(gpStr); } catch (Throwable ignore) {} }
+                if (gpStr != null) { try { prm.gap = Integer.parseInt(gpStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                 String ntStr = queryParam(query, "nt");
-                if (ntStr != null) { try { YspDrm.TYPES = Integer.parseInt(ntStr); } catch (Throwable ignore) {} }
+                if (ntStr != null) { try { prm.types = Integer.parseInt(ntStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                 String drStr = queryParam(query, "dr");
                 if (drStr != null) {
-                    try { YspDrm.MODE = Integer.parseInt(drStr); jlog("DRM_MODE " + YspDrm.MODE); } catch (Throwable ignore) {}
+                    try { prm.mode = Integer.parseInt(drStr); jlog("DRM_MODE " + prm.mode); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                 }
                 String tStr = queryParam(query, "t");
-                if (tStr != null) { try { t = Long.parseLong(tStr); } catch (Throwable ignore) {} }
+                if (tStr != null) { try { t = Long.parseLong(tStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                 String real = (idx >= 0 && t > 0) ? psegByTime(idx, t) : null;
-                if (real == null && idx >= 0 && t > 0 && !Boolean.TRUE.equals(PSEG_TAILED.get("t" + idx))) {
+                if (real == null && idx >= 0 && t > 0 && !psegTailed(idx)) {
                     dropSegCache(idx);
-                    try { Thread.sleep(150L); } catch (Throwable ignore) {}
+                    try { Thread.sleep(150L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
                     real = psegByTime(idx, t);
                     if (real != null) jlog("PSEG_RETRY_OK " + idx + " t=" + t);
                 }
                 if (real == null) { jlog("PSEG_MISS " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
-                boolean drm = idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]);
+                Boolean segDrm = drmOf(idx);
+                boolean drm = segDrm != null ? segDrm.booleanValue()
+                        : (idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]));
                 jlog("PSEG_URL " + idx + " " + real);
                 byte[] praw = fetchUrlBytesRetry(real, 3);
                 if (praw != null && drm) {
-                    int rawScore = tsSyncScore(praw);
                     String name = replaySegName(idx, real);
                     if (name != null && YspDrm.INSTANCE.supportsSegmentName(name)) {
-                        byte[] dec = YspDrm.INSTANCE.decrypt(praw, name);
+                        int rawScore = tsSyncScore(praw);
+                        byte[] dec = YspDrm.INSTANCE.decrypt(praw, name, prm);
                         boolean same = dec == null || dec == praw || (dec.length == praw.length && java.util.Arrays.equals(dec, praw));
-                        int decScore = tsSyncScore(dec);
-                        boolean useDec = !same && decScore >= 0 && (rawScore < 0 || decScore >= rawScore);
-                        if (useDec) praw = dec;
-                        jlog("PSEG_DRM " + idx + " name=" + name + " applied=" + useDec + " raw=" + rawScore + " dec=" + decScore);
+                        if (!same) praw = dec;
+                        jlog("PSEG_DRM " + idx + " name=" + name + " applied=" + (!same) + " raw=" + rawScore + " n=" + praw.length);
                     } else jlog("PSEG_DRM_UNSUP " + idx);
+                } else if (praw != null) {
+                    jlog("PSEG_PLAIN " + idx + " t=" + t);
                 }
                 if (praw == null) { jlog("PSEG_FAIL " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
                 jlog("PSEG " + idx + " t=" + t + " drm=" + drm + " n=" + praw.length);
@@ -583,16 +614,16 @@ public class Ysp extends Spider {
                     String ip = path.substring(5);
                     int dot = ip.indexOf('.');
                     if (dot > 0) ip = ip.substring(0, dot);
-                    try { idx = Integer.parseInt(ip); } catch (Throwable ignore) {}
+                    try { idx = Integer.parseInt(ip); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                     long pb = 0L;
                     long pe = 0L;
                     String sk = null;
                     String pbStr = queryParam(query, "pb");
                     String peStr = queryParam(query, "pe");
                     String backStr = queryParam(query, "back");
-                    if (peStr != null) { try { pe = Long.parseLong(peStr); } catch (Throwable ignore) {} }
+                    if (peStr != null) { try { pe = Long.parseLong(peStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                     if (pbStr != null) {
-                        try { pb = Long.parseLong(pbStr); } catch (Throwable ignore) {}
+                        try { pb = Long.parseLong(pbStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                         if (pb > 0) sk = idx + ":pb:" + pb;
                     } else if (backStr != null) {
                         try {
@@ -602,7 +633,7 @@ public class Ysp extends Spider {
                                 pb = System.currentTimeMillis() / 1000 + serverOffsetSec - back;
                                 sk = idx + ":back:" + back;
                             }
-                        } catch (Throwable ignore) {}
+                        } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                     }
                     if (pb > 0 && sk != null) {
                         String pl = (pe > pb + 60) ? programPlaylist(idx, pb, pe) : null;
@@ -628,13 +659,13 @@ public class Ysp extends Spider {
                         body = out.toString().getBytes("UTF-8");
                         jlog("M3U " + idx + " len=" + body.length);
                     } else body = "#EXTM3U\n".getBytes("UTF-8");
-                } catch (Throwable t) { jlog("M3UERR=" + t); body = "#EXTM3U\n".getBytes("UTF-8"); }
+                } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("M3UERR=" + t); body = "#EXTM3U\n".getBytes("UTF-8"); }
                 sendHttp(c, body, ctype); return;
             }
             body = "#EXTM3U\n".getBytes("UTF-8");
             sendHttp(c, body, ctype);
-        } catch (Throwable t) {
-            try { c.close(); } catch (Throwable ignore) {}
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
+            try { c.close(); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
         }
     }
 
@@ -645,6 +676,7 @@ public class Ysp extends Spider {
     private static final Object SEG_LOCK = new Object();
     private static final java.util.Map<String, java.util.List<String[]>> SEG_CACHE = new java.util.HashMap<String, java.util.List<String[]>>();
     private static final java.util.Map<String, long[]> SEG_STATE = new java.util.HashMap<String, long[]>();
+    private static final java.util.Map<String, Boolean> SEG_DRM = new java.util.HashMap<String, Boolean>();
     private static final java.util.Map<String, Boolean> PSEG_TAILED = new java.util.HashMap<String, Boolean>();
 
     private static final java.util.Map<String, java.util.LinkedHashMap<String, Boolean>> SEG_RECENT = new java.util.HashMap<String, java.util.LinkedHashMap<String, Boolean>>();
@@ -710,7 +742,7 @@ public class Ysp extends Spider {
     private static double medianDur(java.util.List<String[]> segs) {
         java.util.List<Double> ds = new java.util.ArrayList<Double>();
         for (int i = 0; i < segs.size(); i++) {
-            try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) {}
+            try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
         }
         if (ds.isEmpty()) return 5.28;
         java.util.Collections.sort(ds);
@@ -752,7 +784,7 @@ public class Ysp extends Spider {
 
     private static long stOf(String[] seg) {
         if (seg == null || seg.length < 1) return -1L;
-        try { return Long.parseLong(seg[0]); } catch (Throwable t) { return -1L; }
+        try { return Long.parseLong(seg[0]); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; return -1L; }
     }
 
     private static long starttimeOf(String url) {
@@ -761,7 +793,7 @@ public class Ysp extends Spider {
         if (q < 0) return -1L;
         String st = queryParam(url.substring(q + 1), "starttime");
         if (st == null) return -1L;
-        try { return Long.parseLong(st); } catch (Throwable t) { return -1L; }
+        try { return Long.parseLong(st); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; return -1L; }
     }
 
     private static int tsSyncScore(byte[] b) {
@@ -774,7 +806,18 @@ public class Ysp extends Spider {
     }
 
     private static void dropSegCache(int idx) {
-        synchronized (SEG_LOCK) { SEG_CACHE.remove("s" + idx); }
+        synchronized (SEG_LOCK) {
+            SEG_CACHE.remove("s" + idx);
+            SEG_DRM.remove("d" + idx);
+        }
+    }
+
+    private static Boolean drmOf(int idx) {
+        synchronized (SEG_LOCK) { return SEG_DRM.get("d" + idx); }
+    }
+
+    private static boolean psegTailed(int idx) {
+        synchronized (PSEG_TAILED) { return Boolean.TRUE.equals(PSEG_TAILED.get("t" + idx)); }
     }
 
     private static Object segFetchLock(int idx) {
@@ -821,7 +864,10 @@ public class Ysp extends Spider {
                 ok.add(new String[]{ String.valueOf(winSt), raw.get(i)[1], u });
             }
             if (ok.isEmpty()) return null;
-            synchronized (SEG_LOCK) { SEG_CACHE.put(key, ok); }
+            synchronized (SEG_LOCK) {
+                SEG_CACHE.put(key, ok);
+                SEG_DRM.put("d" + idx, Boolean.valueOf("1".equals(w[2])));
+            }
             jlog("PLSEG " + idx + " t=" + t + " n=" + ok.size() + " win=" + winSt + " drop=" + dropped
                 + " k0=" + keyOf(ok.get(0)[2]) + " k1=" + keyOf(ok.get(ok.size() - 1)[2]));
             return ok;
@@ -847,7 +893,7 @@ public class Ysp extends Spider {
         if (cur <= 0) return -1;
         for (int i = 0; i < segs.size(); i++) {
             double d = 5.0;
-            try { d = Double.parseDouble(segs.get(i)[1]); } catch (Throwable ignore) {}
+            try { d = Double.parseDouble(segs.get(i)[1]); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
             if (t < cur + (long) Math.round(d)) return i;
             cur += (long) Math.round(d);
         }
@@ -871,7 +917,7 @@ public class Ysp extends Spider {
             long d = lastT > 0 ? t - lastT : Long.MIN_VALUE / 4;
             String mode;
             int pick = -1;
-            if (lastT > 0 && (d < -1 || d > 90)) { clearServed(idx); lastKey = ""; PSEG_TAILED.remove("t" + idx); }
+            if (lastT > 0 && (d < -1 || d > 90)) { clearServed(idx); lastKey = ""; synchronized (PSEG_TAILED) { PSEG_TAILED.remove("t" + idx); } }
             if (lastKey.length() > 0) {
                 mode = "adv";
                 int li = indexOfKey(segs, lastKey);
@@ -883,7 +929,7 @@ public class Ysp extends Spider {
                     li = indexOfKey(segs, lastKey);
                     pick = firstUnservedFrom(idx, segs, li >= 0 ? li + 1 : 0);
                 }
-                if (pick < 0) { PSEG_TAILED.put("t" + idx, Boolean.TRUE); jlog("PSEG_TAIL " + idx + " t=" + t + " n=" + segs.size()); return null; }
+                if (pick < 0) { synchronized (PSEG_TAILED) { PSEG_TAILED.put("t" + idx, Boolean.TRUE); } jlog("PSEG_TAIL " + idx + " t=" + t + " n=" + segs.size()); return null; }
             } else {
                 mode = "seek";
                 pick = byClock(segs, t);
@@ -920,7 +966,7 @@ public class Ysp extends Spider {
         java.util.List<String[]> segs = parsePlaylist(w[0], w[1]);
         java.util.List<Double> ds = new java.util.ArrayList<Double>();
         for (int i = 0; i < segs.size(); i++) {
-            try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) {}
+            try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
         }
         if (!ds.isEmpty()) {
             java.util.Collections.sort(ds);
@@ -951,7 +997,7 @@ public class Ysp extends Spider {
             OutputStream os = c.getOutputStream();
             os.write(("HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nContent-Length: 0\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
             os.flush(); c.close();
-        } catch (Throwable ignore) {}
+        } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
     }
 
     private static void sendHttp(Socket c, byte[] body, String ctype) {
@@ -959,7 +1005,7 @@ public class Ysp extends Spider {
             OutputStream os = c.getOutputStream();
             os.write(("HTTP/1.1 200 OK\r\nContent-Type: " + ctype + "\r\nContent-Length: " + body.length + "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
             os.write(body); os.flush(); c.close();
-        } catch (Throwable ignore) {}
+        } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
     }
 
     private static String proxyUrl(int idx) {
@@ -967,7 +1013,12 @@ public class Ysp extends Spider {
         return "http://127.0.0.1:" + proxyPort + "/live/" + idx;
     }
 
+    private static volatile String logPath = null;
+    private static final Object LOG_LOCK = new Object();
+
     private static void jlog(String s) {
+        try { android.util.Log.i("Ysp", s); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
+        String line = System.currentTimeMillis() + " " + s + "\n";
         String[] paths = {
             "/sdcard/TV/ysp_java.log",
             "/sdcard/Android/data/com.fongmi.android.tv/files/ysp_java.log",
@@ -975,21 +1026,54 @@ public class Ysp extends Spider {
             "/storage/emulated/0/Android/data/com.fongmi.android.t9/files/ysp_java.log",
             "/data/local/tmp/ysp_java.log"
         };
-        try { android.util.Log.i("Ysp", s); } catch (Throwable ignore) {}
-        for (int i = 0; i < paths.length; i++) {
-            try {
-                java.io.File f = new java.io.File(paths[i]);
-                java.io.File par = f.getParentFile();
-                if (par != null && !par.exists()) par.mkdirs();
-                java.io.FileOutputStream o = new java.io.FileOutputStream(f, true);
-                o.write((System.currentTimeMillis() + " " + s + "\n").getBytes("UTF-8"));
-                o.close();
-                return;
-            } catch (Throwable ignore) {}
+        synchronized (LOG_LOCK) {
+            String p = logPath;
+            if (p != null && appendLog(p, line)) return;
+            logPath = null;
+            for (int i = 0; i < paths.length; i++) {
+                if (appendLog(paths[i], line)) { logPath = paths[i]; return; }
+            }
         }
     }
 
-    private static void installCrashHandler() { jlog("CRASH_HANDLER_SKIP"); }
+    private static boolean appendLog(String path, String line) {
+        try {
+            java.io.File f = new java.io.File(path);
+            java.io.File par = f.getParentFile();
+            if (par != null && !par.exists()) par.mkdirs();
+            if (f.length() > 2L * 1024L * 1024L) {
+                java.io.File old = new java.io.File(path + ".1");
+                if (old.exists()) old.delete();
+                f.renameTo(old);
+            }
+            java.io.FileOutputStream o = new java.io.FileOutputStream(f, true);
+            try { o.write(line.getBytes("UTF-8")); } finally { o.close(); }
+            return true;
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
+            return false;
+        }
+    }
+
+    private static final class CrashHandler implements Thread.UncaughtExceptionHandler {
+        private final Thread.UncaughtExceptionHandler prev;
+        CrashHandler(Thread.UncaughtExceptionHandler prev) { this.prev = prev; }
+        public void uncaughtException(Thread th, Throwable e) {
+            try {
+                jlog("CRASH " + th.getName() + " " + android.util.Log.getStackTraceString(e));
+            } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore; }
+            if (prev != null) prev.uncaughtException(th, e);
+        }
+    }
+
+    private static void installCrashHandler() {
+        try {
+            Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler(new CrashHandler(prev));
+            jlog("CRASH_HANDLER_ON");
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
+            jlog("CRASH_HANDLER_FAIL " + t);
+        }
+    }
 
     private static final String LIVEINFO =
         "https://liveinfo.ysp.cctv.cn/?spacode=23&app_version=305080&UPC=&platform=4330303&sdtfrom=v5028"
@@ -1072,7 +1156,7 @@ public class Ysp extends Spider {
                 }
             }
             if (n > 0) jlog("SO_CLEAN removed=" + n);
-        } catch (Throwable ignore) {}
+        } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
     }
 
     private void loadSo(Context context, String name) throws Exception {
@@ -1102,12 +1186,12 @@ public class Ysp extends Spider {
         ctx = context;
         jlog("INIT pkg=" + context.getPackageName() + " arch=" + System.getProperty("os.arch") + " soTag=" + soTag());
         installCrashHandler();
-        try { loadSo(context, "cmdhook"); } catch (Throwable t) { jlog("HOOK_SO_FAIL " + t); }
-        try { loadSo(context, "stdc++"); } catch (Throwable t) { jlog("STDC_SO_FAIL " + t); }
-        try { loadSo(context, "ckeygenerator"); } catch (Throwable t) { jlog("CK_SO_FAIL " + t); }
-        try { loadSo(context, "ckguard"); } catch (Throwable t) { jlog("GUARD_SO_FAIL " + t); }
-        try { installCmdHook(context.getPackageName()); } catch (Throwable t) { jlog("HOOK_FAIL " + t); }
-        try { CKey.INSTANCE.init(context); } catch (Throwable t) { jlog("CK_INIT_ERR " + t); }
+        try { loadSo(context, "cmdhook"); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("HOOK_SO_FAIL " + t); }
+        try { loadSo(context, "stdc++"); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("STDC_SO_FAIL " + t); }
+        try { loadSo(context, "ckeygenerator"); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("CK_SO_FAIL " + t); }
+        try { loadSo(context, "ckguard"); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("GUARD_SO_FAIL " + t); }
+        try { installCmdHook(context.getPackageName()); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("HOOK_FAIL " + t); }
+        try { CKey.INSTANCE.init(context); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("CK_INIT_ERR " + t); }
         jlog("CK_INIT_DONE");
     }
 

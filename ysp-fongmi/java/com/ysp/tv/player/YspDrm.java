@@ -22,11 +22,16 @@ public final class YspDrm {
 
     public static final YspDrm INSTANCE = new YspDrm();
 
-    public static volatile int MODE = 0;
-    public static volatile int PREFIX = 32;
-    public static volatile int TRIM = 0;
-    public static volatile int TYPES = 0;
-    public static volatile int GAP = 0;
+    /** 单次请求的解密参数；不得跨请求共享（并发请求各持一份）。 */
+    public static final class Params {
+        public int prefix = 32;
+        public int trim = 0;
+        public int types = 0;
+        public int gap = 0;
+        public int mode = 0;
+    }
+
+    private static final Params DEFAULT_PARAMS = new Params();
 
     private static final int CLEAR_PREFIX_BYTES = 32;
     private static final int TS = 188;
@@ -36,7 +41,7 @@ public final class YspDrm {
     private static void put(String id, String key, String iv) {
         try {
             MATERIALS.put(id, new byte[][]{key.getBytes("US-ASCII"), iv.getBytes("US-ASCII")});
-        } catch (Throwable ignore) {
+        } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;
         }
     }
 
@@ -73,6 +78,10 @@ public final class YspDrm {
     }
 
     public byte[] decrypt(byte[] segment, String segmentName) {
+        return decrypt(segment, segmentName, DEFAULT_PARAMS);
+    }
+
+    public byte[] decrypt(byte[] segment, String segmentName, Params prm) {
         if (segment == null || segment.length < TS || segment[0] != 0x47) return segment;
         byte[][] mat = MATERIALS.get(contentId(segmentName));
         if (mat == null) return segment;
@@ -122,8 +131,8 @@ public final class YspDrm {
         if (esb.length == 0) return segment;
 
         if (pesStart >= 0) pes.add(new int[]{pesStart, esb.length});
-        ArrayList<int[]> ranges = (TYPES == 2) ? decryptPesNals(esb, pes, mat[0], mat[1])
-                                               : decryptSliceNals(esb, mat[0], mat[1]);
+        ArrayList<int[]> ranges = (prm.types == 2) ? decryptPesNals(esb, pes, mat[0], mat[1], prm)
+                                                   : decryptSliceNals(esb, mat[0], mat[1], prm);
         if (ranges.isEmpty()) return segment;
 
         byte[] out = new byte[segment.length];
@@ -166,7 +175,7 @@ public final class YspDrm {
         return bestPid < 0 ? null : Integer.valueOf(bestPid);
     }
 
-    private ArrayList<int[]> decryptPesNals(byte[] es, ArrayList<int[]> pes, byte[] key, byte[] iv) {
+    private ArrayList<int[]> decryptPesNals(byte[] es, ArrayList<int[]> pes, byte[] key, byte[] iv, Params prm) {
         ArrayList<int[]> out = new ArrayList<int[]>();
         for (int k = 0; k < pes.size(); k++) {
             int s0 = pes.get(k)[0];
@@ -179,9 +188,9 @@ public final class YspDrm {
             if (nalStart >= e0) continue;
             int type = es[nalStart] & 0x1F;
             if (type != 1 && type != 5) continue;
-            int encStart = nalStart + PREFIX;
+            int encStart = nalStart + prm.prefix;
             if (encStart >= e0) continue;
-            int avail0 = e0 - encStart - TRIM;
+            int avail0 = e0 - encStart - prm.trim;
             int len = avail0 <= 1 ? 0 : ((avail0 - 1) / 16) * 16;
             if (len <= 0) continue;
             cbcDecrypt(es, encStart, len, key, iv);
@@ -190,7 +199,7 @@ public final class YspDrm {
         return out;
     }
 
-    private ArrayList<int[]> decryptSliceNals(byte[] es, byte[] key, byte[] iv) {
+    private ArrayList<int[]> decryptSliceNals(byte[] es, byte[] key, byte[] iv, Params prm) {
         ArrayList<int[]> out = new ArrayList<int[]>();
         int n = es.length;
         int i = 0;
@@ -202,9 +211,9 @@ public final class YspDrm {
             if (sc4 || sc3) {
                 int scLen = sc4 ? 4 : 3;
                 boolean keep = true;
-                if (lastPos >= 0 && GAP > 0 && i - lastPos < GAP) keep = false;
+                if (lastPos >= 0 && prm.gap > 0 && i - (lastPos + lastLen) < prm.gap) keep = false;
                 if (keep) {
-                    if (lastPos >= 0) handleNal(es, lastPos + lastLen, i, key, iv, out);
+                    if (lastPos >= 0) handleNal(es, lastPos + lastLen, i, key, iv, out, prm);
                     lastPos = i;
                     lastLen = scLen;
                 }
@@ -213,22 +222,22 @@ public final class YspDrm {
             }
             i++;
         }
-        if (lastPos >= 0) handleNal(es, lastPos + lastLen, n, key, iv, out);
+        if (lastPos >= 0) handleNal(es, lastPos + lastLen, n, key, iv, out, prm);
         return out;
     }
 
-    private void handleNal(byte[] es, int nalStart, int next, byte[] key, byte[] iv, ArrayList<int[]> out) {
+    private void handleNal(byte[] es, int nalStart, int next, byte[] key, byte[] iv, ArrayList<int[]> out, Params prm) {
         if (nalStart >= next) return;
         int type = es[nalStart] & 0x1F;
-        if (TYPES == 0) {
+        if (prm.types == 0) {
             if (type != 1 && type != 5) return;
         } else {
             if (type < 1 || type > 5) return;
         }
-        int encStart = nalStart + PREFIX;
+        int encStart = nalStart + prm.prefix;
         if (encStart >= next) return;
-        int mode = MODE;
-        int avail = next - encStart - TRIM;
+        int mode = prm.mode;
+        int avail = next - encStart - prm.trim;
         if (avail <= 0) return;
         int len;
         if (mode == 1) {
@@ -251,10 +260,11 @@ public final class YspDrm {
         byte[] prev = new byte[16];
         System.arraycopy(iv, 0, prev, 0, 16);
         byte[] blk = new byte[16];
+        byte[] d = new byte[16];
         for (int p = 0; p < len; p += 16) {
             int o = off + p;
             System.arraycopy(buf, o, blk, 0, 16);
-            byte[] d = block(blk, 0, rk);
+            block(blk, 0, rk, d);
             for (int j = 0; j < 16; j++) buf[o + j] = (byte) (d[j] ^ prev[j]);
             System.arraycopy(blk, 0, prev, 0, 16);
         }
@@ -271,17 +281,30 @@ public final class YspDrm {
             System.arraycopy(buf, off + full - 16, prev, 0, 16);
         }
         int[] ek = encryptKeys(key);
-        byte[] ks = block(prev, 0, ek);
+        byte[] ks = new byte[16];
+        block(prev, 0, ek, ks);
         int o = off + full;
         for (int j = 0; j < rem; j++) buf[o + j] = (byte) (buf[o + j] ^ ks[j]);
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<String, int[]> KEY_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<String, int[]>();
+
     private int[] encryptKeys(byte[] key) {
-        return expandKey(key, false);
+        return keysFor(key, false);
     }
 
     private int[] decryptKeys(byte[] key) {
-        return expandKey(key, true);
+        return keysFor(key, true);
+    }
+
+    private int[] keysFor(byte[] key, boolean reverse) {
+        String k = new String(key, java.nio.charset.StandardCharsets.US_ASCII) + (reverse ? "D" : "E");
+        int[] r = KEY_CACHE.get(k);
+        if (r != null) return r;
+        r = expandKey(key, reverse);
+        int[] prev = KEY_CACHE.putIfAbsent(k, r);
+        return prev != null ? prev : r;
     }
 
     private int[] expandKey(byte[] key, boolean reverse) {
@@ -295,7 +318,7 @@ public final class YspDrm {
         return rk;
     }
 
-    private static byte[] block(byte[] in, int off, int[] rk) {
+    private static void block(byte[] in, int off, int[] rk, byte[] out) {
         int x0 = readInt(in, off);
         int x1 = readInt(in, off + 4);
         int x2 = readInt(in, off + 8);
@@ -307,12 +330,10 @@ public final class YspDrm {
             x2 = x3;
             x3 = x4;
         }
-        byte[] out = new byte[16];
         writeInt(out, 0, x3);
         writeInt(out, 4, x2);
         writeInt(out, 8, x1);
         writeInt(out, 12, x0);
-        return out;
     }
 
     private static int roundTransform(int v) {

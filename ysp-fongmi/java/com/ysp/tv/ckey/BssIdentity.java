@@ -73,7 +73,7 @@ public final class BssIdentity {
             Field f;
             try {
                 f = cls.getDeclaredField("theUnsafe");
-            } catch (Throwable t) {
+            } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
                 f = cls.getDeclaredField("theInstance");
             }
             f.setAccessible(true);
@@ -81,7 +81,7 @@ public final class BssIdentity {
             putByte = cls.getMethod("putByte", long.class, byte.class);
             getByte = cls.getMethod("getByte", long.class);
             return true;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             Log.e(TAG, "Unsafe 初始化失败", t);
             return false;
         }
@@ -104,7 +104,7 @@ public final class BssIdentity {
             } finally {
                 br.close();
             }
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return null;
         }
     }
@@ -133,7 +133,7 @@ public final class BssIdentity {
                 put.invoke(u, at + s.length(), (byte) 0);
             }
             return verify(u, bss);
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             Log.e(TAG, "写 .bss 身份槽失败", t);
             return false;
         }
@@ -153,26 +153,37 @@ public final class BssIdentity {
                 }
             }
             return true;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return false;
         }
     }
 
-    public synchronized void startWatchdog() {
-        if (watchdog != null) return;
-        Thread t = new Thread(() -> {
-            while (!Thread.currentThread().isInterrupted()) {
-                try {
-                    INSTANCE.apply();
-                } catch (Throwable ignore) {
+    private static final class Watchdog implements Runnable {
+        public void run() {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    try {
+                        INSTANCE.apply();
+                    } catch (Throwable e) {
+                        if (e instanceof VirtualMachineError || e instanceof ThreadDeath) throw (Error) e;
+                    }
+                    try {
+                        Thread.sleep(60L);
+                    } catch (InterruptedException ie) {
+                        return;
+                    }
                 }
-                try {
-                    Thread.sleep(60L);
-                } catch (InterruptedException e) {
-                    return;
+            } finally {
+                synchronized (BssIdentity.class) {
+                    if (watchdog == Thread.currentThread()) watchdog = null;
                 }
             }
-        }, "bss-identity-watchdog");
+        }
+    }
+
+    public synchronized void startWatchdog() {
+        if (watchdog != null && watchdog.isAlive()) return;
+        Thread t = new Thread(new Watchdog(), "bss-identity-watchdog");
         t.setDaemon(true);
         t.start();
         watchdog = t;

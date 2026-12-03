@@ -43,7 +43,7 @@ public final class NativeMapsPresence {
                 if (text.contains(t)) n++;
             }
             return n;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return -1;
         }
     }
@@ -66,7 +66,7 @@ public final class NativeMapsPresence {
             try {
                 Class.forName(COMM + c);
                 n++;
-            } catch (Throwable ignore) {
+            } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;
             }
         }
         return n;
@@ -88,14 +88,14 @@ public final class NativeMapsPresence {
                 map.load();
                 held.add(map);
                 Log.i(TAG, "mapped " + name + " len=" + f.length());
-            } catch (Throwable t) {
+            } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
                 Log.e(TAG, "map " + name + " failed", t);
             }
         }
         for (String c : COMM_CLASSES) {
             try {
                 Class.forName(COMM + c);
-            } catch (Throwable t) {
+            } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
                 Log.w(TAG, "preload " + c + " failed", t);
             }
         }

@@ -916,11 +916,11 @@ public class FakePm extends PackageManager {
                 if (currentApplication != null) {
                     packageInfo = this.real.getPackageInfo(currentApplication.getPackageName(), i);
                 }
-            } catch (Throwable th) {
+            } catch (Throwable th) { if (th instanceof VirtualMachineError || th instanceof ThreadDeath) throw (Error) th;
             }
             try {
                 packageInfo = new PackageInfo();
-            } catch (Throwable th2) {
+            } catch (Throwable th2) { if (th2 instanceof VirtualMachineError || th2 instanceof ThreadDeath) throw (Error) th2;
                 packageInfo = null;
             }
         }
@@ -933,7 +933,7 @@ public class FakePm extends PackageManager {
         }
         try {
             packageInfo.signatures = officialSign();
-        } catch (Throwable unused) {
+        } catch (Throwable unused) { if (unused instanceof VirtualMachineError || unused instanceof ThreadDeath) throw (Error) unused;
         }
         return packageInfo;
     }
@@ -947,7 +947,13 @@ public class FakePm extends PackageManager {
         try {
             return this.real.getPackageInfo(versionedPackage, i);
         } catch (Exception e) {
-            return null;
+            try {
+                return getPackageInfo(versionedPackage.getPackageName(), i);
+            } catch (Exception e2) {
+                PackageInfo pi = new PackageInfo();
+                pi.packageName = OFF;
+                return pi;
+            }
         }
     }
 
@@ -956,7 +962,7 @@ public class FakePm extends PackageManager {
         try {
             return this.real.currentToCanonicalPackageNames(strArr);
         } catch (Exception e) {
-            return null;
+            return new String[0];
         }
     }
 
@@ -965,7 +971,7 @@ public class FakePm extends PackageManager {
         try {
             return this.real.canonicalToCurrentPackageNames(strArr);
         } catch (Exception e) {
-            return null;
+            return new String[0];
         }
     }
 
@@ -992,7 +998,7 @@ public class FakePm extends PackageManager {
         try {
             return this.real.getPackageGids(str);
         } catch (Exception e) {
-            return null;
+            return new int[0];
         }
     }
 
@@ -1001,7 +1007,7 @@ public class FakePm extends PackageManager {
         try {
             return this.real.getPackageGids(str, i);
         } catch (Exception e) {
-            return null;
+            return new int[0];
         }
     }
 
@@ -1771,7 +1777,7 @@ public class FakePm extends PackageManager {
             Class<?> at = Class.forName("android.app.ActivityThread");
             java.lang.reflect.Method m = at.getMethod("currentApplication");
             return (Application) m.invoke(null);
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return null;
         }
     }

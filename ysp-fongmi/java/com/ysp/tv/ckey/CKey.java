@@ -32,6 +32,7 @@ public final class CKey {
 
     private static volatile Context appContext;
     private static volatile boolean inited;
+    private static volatile boolean nativeInited;
     private static volatile int lastCKeyLen;
     private static volatile String loadError;
     private static volatile String staGuid = DEFAULT_STA_GUID;
@@ -97,21 +98,23 @@ public final class CKey {
             CKeyFacade.mBeaconID = staGuid;
             CKeyFacade.mContext = app;
 
-            NativeMapsPresence.INSTANCE.ensure(wrapped);
-            CKeyGuard.INSTANCE.init(wrapped, versionName(wrapped));
-
-            new CKeyFacade().CkeyMoudleInit(staGuid, deviceGuid, VSKEY, app);
+            if (!nativeInited) {
+                NativeMapsPresence.INSTANCE.ensure(wrapped);
+                CKeyGuard.INSTANCE.init(wrapped, versionName(wrapped));
+                new CKeyFacade().CkeyMoudleInit(staGuid, deviceGuid, VSKEY, app);
+                nativeInited = true;
+            }
             inited = true;
             BssIdentity.INSTANCE.startWatchdog();
 
             String ver;
             try {
                 ver = CKeyFacade.getCKeyVersion();
-            } catch (Throwable t) {
+            } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
                 ver = null;
             }
             Log.i("CKey", "CkeyMoudleInit ok, version=" + ver);
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             loadError = String.valueOf(t);
             Log.e("CKey", "CkeyMoudleInit failed", t);
         }
@@ -122,7 +125,7 @@ public final class CKey {
             String v = context.getPackageManager()
                     .getPackageInfo("com.cctv.yangshipin.app.androidp", 0).versionName;
             return v == null ? "" : v;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return "";
         }
     }
@@ -164,7 +167,7 @@ public final class CKey {
         try {
             Log.i("CKey", "BssIdentity apply=" + BssIdentity.INSTANCE.apply());
             return CKeyFacade.getCKey(getGUID(), fntick, vid, APP_VER, "4330303", SDTFROM, flags, flags.length, guard());
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             Log.e("CKey", "getCKey failed", t);
             return "";
         }
@@ -176,19 +179,19 @@ public final class CKey {
             if (c == null) return "";
             String g = CKeyGuard.INSTANCE.genGuard(c, APP_VER);
             return g == null ? "" : g;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return "";
         }
     }
 
     public String revoi(String code) {
-        if (code == null) throw new NullPointerException("code");
+        if (code == null || code.length() == 0) return "";
         Context c = appContext;
         if (c == null) return "";
         try {
             String r = CKeyGuard.INSTANCE.getRevoi(c, code);
             return r == null ? "" : r;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return "";
         }
     }
@@ -199,7 +202,7 @@ public final class CKey {
         try {
             String r = CKeyGuard.INSTANCE.estId(c);
             return r == null ? "" : r;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return "";
         }
     }

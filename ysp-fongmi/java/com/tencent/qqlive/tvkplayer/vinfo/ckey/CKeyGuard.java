@@ -55,7 +55,7 @@ public final class CKeyGuard {
         try {
             String r = sRevoi(context, str);
             return r == null ? "" : r;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return "";
         }
     }
@@ -76,11 +76,11 @@ public final class CKeyGuard {
             String v;
             try {
                 v = sVersion();
-            } catch (Throwable t) {
+            } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
                 v = null;
             }
             Log.i(TAG, "sGuardInit ok, version=" + v);
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             Log.e(TAG, "sGuardInit failed", t);
         }
         registerEst(app, versionName);
@@ -90,8 +90,13 @@ public final class CKeyGuard {
         try {
             File est = new File(context.getFilesDir(), "est");
             if (est.exists()) {
-                Log.i(TAG, "est 已存在，跳过 registerEst");
-                return;
+                String cur = readText(est).trim();
+                if (cur.length() >= 8) {
+                    Log.i(TAG, "est 已存在，跳过 registerEst");
+                    return;
+                }
+                Log.w(TAG, "est 内容异常 len=" + cur.length() + "，重新注册");
+                if (!est.delete()) Log.w(TAG, "删除异常 est 失败");
             }
             byte[] plain = deviceInfo(context).getBytes(StandardCharsets.UTF_8);
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -106,11 +111,15 @@ public final class CKeyGuard {
                 fos.close();
             }
             int code = registerEstId(versionName, "", gzipped, est.getAbsolutePath());
-            Log.i(TAG, "registerEstId code=" + code + " est=" + est.exists() + " len=" + est.length());
-            if (est.exists()) {
-                Log.i(TAG, "est=" + take(readText(est), 20) + "…");
+            String got = est.exists() ? readText(est).trim() : "";
+            Log.i(TAG, "registerEstId code=" + code + " est=" + est.exists() + " len=" + got.length());
+            if (got.length() < 8) {
+                Log.e(TAG, "registerEst 产物异常 len=" + got.length() + "，下次重试");
+                if (est.exists()) est.delete();
+            } else {
+                Log.i(TAG, "est=" + take(got, 20) + "…");
             }
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             Log.e(TAG, "registerEst failed", t);
         }
     }
@@ -127,7 +136,7 @@ public final class CKeyGuard {
             } finally {
                 br.close();
             }
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return "";
         }
     }
@@ -144,7 +153,7 @@ public final class CKeyGuard {
             String text = readText(f);
             String[] parts = text.split("\r\n");
             return parts.length > 0 ? parts[0].trim() : "";
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return "";
         }
     }
@@ -160,7 +169,7 @@ public final class CKeyGuard {
             ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
             am.getMemoryInfo(mi);
             mem = String.format(Locale.US, "%.2f GB", mi.totalMem / 1.073741824E9d);
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             mem = "";
         }
         JSONObject o = new JSONObject();
@@ -177,7 +186,7 @@ public final class CKeyGuard {
             o.put("k77", mem);
             o.put("k32", "d=1&e=1&f=1567542329&g=ABSENT,ABSENT&h=&i=&r=&j=&k=&t=wlan0&l=0&m="
                     + (System.currentTimeMillis() / 1000L) + "&n=0&u=13&v=");
-        } catch (Throwable ignore) {
+        } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;
         }
         return o.toString();
     }
@@ -214,9 +223,15 @@ public final class CKeyGuard {
         long now = System.currentTimeMillis() / 1000L;
         String androidId = androidId(context);
         try {
-            String nativeGuard = new String(sGuard(context.getApplicationContext(), now, androidId, appVer), StandardCharsets.UTF_8);
+            String nativeGuard = "";
+            try {
+                byte[] ng = sGuard(context.getApplicationContext(), now, androidId, appVer);
+                nativeGuard = ng == null ? "" : new String(ng, StandardCharsets.UTF_8);
+            } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
+                Log.w(TAG, "sGuard 调用失败，使用合成路径", t);
+            }
             String out;
-            if (mode == GuardMode.NATIVE) {
+            if (mode == GuardMode.NATIVE && nativeGuard.length() > 0) {
                 out = nativeGuard;
             } else if (mode == GuardMode.SYNTH_TV) {
                 out = GuardCodec.INSTANCE.encode(now, androidId, tvKey1(context), ORIG_PKG, "1100", RNG);
@@ -227,21 +242,21 @@ public final class CKeyGuard {
             lastGuardInfo = mode + " native=" + nativeGuard.length() + " out=" + out.length();
             Log.i(TAG, "genGuard mode=" + mode + " nativeLen=" + nativeGuard.length() + " outLen=" + out.length() + " head=" + take(out, 6));
             return out;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             Log.e(TAG, "genGuard failed", t);
             return "";
         }
     }
 
     private static String tvKey1(Context context) {
-        return ORIG_PKG + "angshipin.app.androidp";
+        return ORIG_PKG;
     }
 
     private static String androidId(Context context) {
         try {
             String v = Settings.Secure.getString(context.getContentResolver(), "android_id");
             return v == null ? "" : v;
-        } catch (Throwable t) {
+        } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             return "";
         }
     }
