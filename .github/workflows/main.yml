@@ -1,6 +1,13 @@
 name: Spider Jar Gen CI
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ysp-fongmi/**'
+      - 'app/**'
+      - '.github/workflows/main.yml'
+
 
 jobs:
   build:
