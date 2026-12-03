@@ -7,10 +7,15 @@ on:
       - 'ysp-fongmi/**'
       - 'app/**'
       - '.github/workflows/main.yml'
+    paths-ignore:
+      - 'ysp-fongmi/ysp_spider.jar'
+      - 'ysp-fongmi/ysp_spider.jar.md5'
+      - 'jar/**'
 
 
 jobs:
   build:
+    if: github.actor != 'github-actions[bot]'
     runs-on: windows-latest
     
     steps:
