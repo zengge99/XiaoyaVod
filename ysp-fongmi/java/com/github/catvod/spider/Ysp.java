@@ -42,7 +42,7 @@ public class Ysp extends Spider {
     private static volatile ServerSocket proxyServer = null;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
-    private static final String SO_VER = "20261203e";
+    private static final String SO_VER = "20261203f";
     private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
     private static volatile long lastServerOkMs = 0;

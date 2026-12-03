@@ -105,16 +105,12 @@ public final class CatchupSession {
     /** Build the synthetic VOD playlist served to the player. */
     public String playlist(String base) {
         StringBuilder sb = new StringBuilder(64 + (int) Math.min(6L * m, 262144L));
-        sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n");
         sb.append("#EXT-X-TARGETDURATION:").append((long) Math.ceil(dur) + 1).append("\n");
         sb.append("#EXT-X-MEDIA-SEQUENCE:0\n");
         for (long i = 0; i < m; i++) {
             long seq = s0 + i;
             long t = origin + Math.round(i * dur);
-            // 每片都以 IDR 开头（#EXT-X-INDEPENDENT-SEGMENTS），上游片长并不均匀
-            // （实测 4~9s），这里用均匀 EXTINF 会让 ExoPlayer 按时间轴裁掉下一片开头
-            // 的参考帧 -> 花屏。逐片声明 DISCONTINUITY，让播放器按片独立对齐时间轴。
-            sb.append("#EXT-X-DISCONTINUITY\n");
             sb.append("#EXTINF:").append(String.format(Locale.US, "%.3f", dur)).append(",\n");
             sb.append(base).append("seg/").append(idx)
               .append("?s=").append(seq).append("&t=").append(t)
