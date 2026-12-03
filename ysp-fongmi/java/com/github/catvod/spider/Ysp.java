@@ -42,7 +42,7 @@ public class Ysp extends Spider {
     private static volatile ServerSocket proxyServer = null;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
-    private static final String SO_VER = "20261203b";
+    private static final String SO_VER = "20261203c";
     private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
     private static volatile long lastServerOkMs = 0;
@@ -136,13 +136,20 @@ public class Ysp extends Spider {
             c = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
             c.setRequestProperty("User-Agent", "qqlive");
             c.setRequestProperty("Referer", "https://www.yangshipin.cn/");
-            c.setConnectTimeout(8000); c.setReadTimeout(8000);
+            c.setConnectTimeout(8000); c.setReadTimeout(15000);
             int code = c.getResponseCode();
             if (code >= 400) { jlog("FETCH_HTTP " + code + " " + u.substring(u.lastIndexOf('/')+1)); return null; }
+            long exp = -1L;
+            String cl = c.getHeaderField("Content-Length");
+            if (cl != null) { try { exp = Long.parseLong(cl.trim()); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
             is = c.getInputStream();
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[16384]; int r;
             while ((r = is.read(buf)) > 0) bos.write(buf, 0, r);
+            if (exp > 0 && bos.size() != exp) {
+                jlog("FETCH_SHORT " + bos.size() + "/" + exp + " " + u.substring(u.lastIndexOf('/')+1));
+                return null;
+            }
             return bos.toByteArray();
         } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             jlog("FETCH_ERR=" + t);
