@@ -64,13 +64,13 @@ cKey 由 `libckeygenerator.so` 的 `CKeyFacade.GenCKey` 生成。`prebuilt/class
 #EXT-X-KEY:METHOD=SM4-CBC,VIDEOFORMAT="H.264",KEYFORMAT="urn:uuid:3d5e6d35-...",URI="data:text/plain;base64,..."
 ```
 
-FongMi 的 iJK 内核只认 NONE/AES-128/SAMPLE-AES 系列，不认国密 SM4-CBC，直接黑屏/绿屏。key 表和 `Sm4Cbc`/`CctvDrmSegmentDecryptor` 实现在央视频破解版的 classes3.dex 里（`com.ysp.tv.player`），已随 jar 打包。
+FongMi 的 iJK 内核只认 NONE/AES-128/SAMPLE-AES 系列，不认国密 SM4-CBC，直接黑屏/绿屏。key 表和 SM4-CBC 解密逻辑已移植为仓库内自研 Java：`java/com/ysp/tv/player/YspDrm.java`（不再依赖 classes3.dex 里的旧实现）。
 
 做法（纯插件侧，不改 APK）：
 
 1. `channelPlayurl()` 拿到 playurl 后，先请求一次 m3u8，检测到 `#EXT-X-KEY` 就改返回本地代理地址 `http://127.0.0.1:18089/<key>.m3u8`；
 2. jar 内 `ServerSocket` 起本地 HTTP 服务：收到 m3u8 请求时拉源、去掉 `#EXT-X-KEY` 行、把相对 `.ts` 改成绝对 CDN URL，分片仍走代理；
-3. 收到 `.ts` 请求时拉加密分片，调 `CctvDrmSegmentDecryptor.INSTANCE.decrypt(raw, tsName)` 做 SM4-CBC 解密，返回明文 TS。
+3. 收到 `.ts` 请求时拉加密分片，调 `YspDrm.INSTANCE.decrypt(raw, tsName)` 做 SM4-CBC 解密，返回明文 TS。
 
 **关键判据**：SM4-CBC 解密不改变数据长度，不能用「解密前后长度不同」判断是否生效，要看实际画面（CCTV 11 台标 + 节目内容）。
 

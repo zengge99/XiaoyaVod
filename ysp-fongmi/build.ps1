@@ -16,7 +16,6 @@ Remove-Item -Recurse -Force build\yclass -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path build\yclass | Out-Null
 & javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR;stubs" -d build\yclass `
   "stubs\com\github\catvod\crawler\Spider.java" `
-  "stubs\com\ysp\tv\player\CctvDrmSegmentDecryptor.java" `
   "java\com\ysp\svc\NetBridge.java" `
   "java\com\ysp\tv\player\YspDrm.java" `
   "java\com\github\catvod\spider\Ysp.java"
