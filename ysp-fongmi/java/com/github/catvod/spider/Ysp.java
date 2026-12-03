@@ -834,7 +834,12 @@ public class Ysp extends Spider {
             java.util.List<String[]> cur = SEG_CACHE.get(key);
             if (cur != null && !cur.isEmpty()) {
                 long lo = stOf(cur.get(0));
-                if (t >= lo - 900 && t <= lo + 900) return cur;
+                double span = 0.0;
+                for (int i = 0; i < cur.size(); i++) {
+                    try { span += Double.parseDouble(cur.get(i)[1]); }
+                    catch (Throwable ig) { if (ig instanceof VirtualMachineError || ig instanceof ThreadDeath) throw (Error) ig; span += 5.0; }
+                }
+                if (lo > 0 && t >= lo - 3 && t <= lo + (long) Math.ceil(span) + 3) return cur;
             }
         }
         return null;
@@ -912,34 +917,17 @@ public class Ysp extends Spider {
                 if (hit != null) { jlog("PSEG_REUSE " + idx + " t=" + t + " key=" + keyOf(hit)); return hit; }
             }
             java.util.List<String[]> segs = segList(idx, t);
-            if (segs == null || segs.isEmpty()) return null;
-            String lastKey = "";
-            if (lastT > 0) { synchronized (memo) { String lu = memo.get(Long.valueOf(lastT)); if (lu != null) lastKey = keyOf(lu); } }
-            long d = lastT > 0 ? t - lastT : Long.MIN_VALUE / 4;
-            String mode;
-            int pick = -1;
-            if (lastT > 0 && (d < -1 || d > 90)) { clearServed(idx); lastKey = ""; synchronized (PSEG_TAILED) { PSEG_TAILED.remove("t" + idx); } }
-            if (lastKey.length() > 0) {
-                mode = "adv";
-                int li = indexOfKey(segs, lastKey);
-                pick = firstUnservedFrom(idx, segs, li >= 0 ? li + 1 : 0);
-                if (pick < 0) {
-                    dropSegCache(idx);
-                    segs = segList(idx, t);
-                    if (segs == null || segs.isEmpty()) { jlog("PSEG_FETCHNULL " + idx + " t=" + t); return null; }
-                    li = indexOfKey(segs, lastKey);
-                    pick = firstUnservedFrom(idx, segs, li >= 0 ? li + 1 : 0);
-                }
-                if (pick < 0) { synchronized (PSEG_TAILED) { PSEG_TAILED.put("t" + idx, Boolean.TRUE); } jlog("PSEG_TAIL " + idx + " t=" + t + " n=" + segs.size()); return null; }
-            } else {
-                mode = "seek";
+            if (segs == null || segs.isEmpty()) { dropSegCache(idx); segs = segList(idx, t); }
+            if (segs == null || segs.isEmpty()) { jlog("PSEG_FETCHNULL " + idx + " t=" + t); return null; }
+            int pick = byClock(segs, t);
+            if (pick < 0) pick = 0;
+            if (stOf(segs.get(pick)) > 0 && Math.abs(stOf(segs.get(pick)) - t) > 20) {
+                jlog("PSEG_STALE " + idx + " t=" + t + " win=" + stOf(segs.get(pick)));
+                dropSegCache(idx);
+                segs = segList(idx, t);
+                if (segs == null || segs.isEmpty()) return null;
                 pick = byClock(segs, t);
                 if (pick < 0) pick = 0;
-                String pk = keyOf(segs.get(pick)[2]);
-                if (wasServed(idx, pk)) {
-                    int nx = firstUnservedFrom(idx, segs, pick + 1);
-                    if (nx >= 0) pick = nx;
-                }
             }
             String[] sel = segs.get(pick);
             String kSel = keyOf(sel[2]);
@@ -948,12 +936,12 @@ public class Ysp extends Spider {
             markServed(idx, kSel);
             synchronized (PSEG_TAILED) { PSEG_TAILED.remove("t" + idx); }
             synchronized (memo) { memo.put(Long.valueOf(t), sel[2]); }
-            jlog("PSEG_PICK " + idx + " t=" + t + " win=" + stOf(sel) + " i=" + pick + "/" + segs.size() + " m=" + mode + " key=" + kSel);
+            jlog("PSEG_PICK " + idx + " t=" + t + " win=" + stOf(sel) + " i=" + pick + "/" + segs.size() + " m=anchor key=" + kSel);
             return sel[2];
         }
     }
 
-    private static String programPlaylist(int idx, long pb, long pe) {
+private static String programPlaylist(int idx, long pb, long pe) {
         refreshServerTime();
         long nowSec = System.currentTimeMillis() / 1000 + serverOffsetSec;
         if (pe > nowSec - 20) pe = nowSec - 20;
