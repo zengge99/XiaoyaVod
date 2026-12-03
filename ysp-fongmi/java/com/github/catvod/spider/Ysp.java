@@ -492,6 +492,12 @@ public class Ysp extends Spider {
                 String tStr = queryParam(query, "t");
                 if (tStr != null) { try { t = Long.parseLong(tStr); } catch (Throwable ignore) {} }
                 String real = (idx >= 0 && t > 0) ? psegByTime(idx, t) : null;
+                if (real == null && idx >= 0 && t > 0 && !PSEG_TAILED.get("t" + idx).booleanValue()) {
+                    dropSegCache(idx);
+                    try { Thread.sleep(150L); } catch (Throwable ignore) {}
+                    real = psegByTime(idx, t);
+                    if (real != null) jlog("PSEG_RETRY_OK " + idx + " t=" + t);
+                }
                 if (real == null) { jlog("PSEG_MISS " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
                 boolean drm = idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]);
                 byte[] praw = fetchUrlBytesRetry(real, 3);
@@ -579,6 +585,8 @@ public class Ysp extends Spider {
     private static final Object SEG_LOCK = new Object();
     private static final java.util.Map<String, java.util.List<String[]>> SEG_CACHE = new java.util.HashMap<String, java.util.List<String[]>>();
     private static final java.util.Map<String, long[]> SEG_STATE = new java.util.HashMap<String, long[]>();
+    private static final java.util.Map<String, Boolean> PSEG_TAILED = new java.util.HashMap<String, Boolean>();
+
     private static final java.util.Map<String, java.util.LinkedHashMap<String, Boolean>> SEG_RECENT = new java.util.HashMap<String, java.util.LinkedHashMap<String, Boolean>>();
     private static final java.util.Map<String, java.util.LinkedHashMap<Long, String>> SEG_MEMO = new java.util.HashMap<String, java.util.LinkedHashMap<Long, String>>();
 
@@ -798,7 +806,7 @@ public class Ysp extends Spider {
             long d = lastT > 0 ? t - lastT : Long.MIN_VALUE / 4;
             String mode;
             int pick = -1;
-            if (lastT > 0 && (d < -1 || d > 90)) { clearServed(idx); lastKey = ""; }
+            if (lastT > 0 && (d < -1 || d > 90)) { clearServed(idx); lastKey = ""; PSEG_TAILED.remove("t" + idx); }
             if (lastKey.length() > 0) {
                 mode = "adv";
                 int li = indexOfKey(segs, lastKey);
@@ -806,11 +814,11 @@ public class Ysp extends Spider {
                 if (pick < 0) {
                     dropSegCache(idx);
                     segs = segList(idx, t);
-                    if (segs == null || segs.isEmpty()) { jlog("PSEG_TAIL " + idx + " t=" + t); return null; }
+                    if (segs == null || segs.isEmpty()) { jlog("PSEG_FETCHNULL " + idx + " t=" + t); return null; }
                     li = indexOfKey(segs, lastKey);
                     pick = firstUnservedFrom(idx, segs, li >= 0 ? li + 1 : 0);
                 }
-                if (pick < 0) { jlog("PSEG_TAIL " + idx + " t=" + t + " n=" + segs.size()); return null; }
+                if (pick < 0) { PSEG_TAILED.put("t" + idx, Boolean.TRUE); jlog("PSEG_TAIL " + idx + " t=" + t + " n=" + segs.size()); return null; }
             } else {
                 mode = "seek";
                 pick = byClock(segs, t);
@@ -826,6 +834,7 @@ public class Ysp extends Spider {
             state[0] = t;
             state[1] = stOf(sel);
             markServed(idx, kSel);
+            synchronized (PSEG_TAILED) { PSEG_TAILED.remove("t" + idx); }
             synchronized (memo) { memo.put(Long.valueOf(t), sel[2]); }
             jlog("PSEG_PICK " + idx + " t=" + t + " win=" + stOf(sel) + " i=" + pick + "/" + segs.size() + " m=" + mode + " key=" + kSel);
             return sel[2];
