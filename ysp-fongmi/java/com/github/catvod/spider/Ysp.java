@@ -248,6 +248,14 @@ public class Ysp extends Spider {
 
     private static String[] fetchSeekPlaylist(int idx, long pb) {
         String pk = idx + ":" + pb;
+        synchronized (PU_FAIL) {
+            Long fms = PU_FAIL.get(pk);
+            if (fms != null) {
+                long fage = System.currentTimeMillis() - fms.longValue();
+                if (fage >= 0 && fage < PU_FAIL_TTL_MS) { jlog("PU_FAILHIT " + idx + " pb=" + pb); return null; }
+                PU_FAIL.remove(pk);
+            }
+        }
         String pu = null;
         long hitAge = -1L;
         long nowMs = System.currentTimeMillis();
@@ -261,7 +269,11 @@ public class Ysp extends Spider {
         }
         if (pu == null) {
             pu = freshPlayurl(idx, pb);
-            if (pu == null) return null;
+            if (pu == null) {
+                synchronized (PU_FAIL) { PU_FAIL.put(pk, Long.valueOf(System.currentTimeMillis())); }
+                return null;
+            }
+            synchronized (PU_FAIL) { PU_FAIL.remove(pk); }
             synchronized (SEEK_PU) { SEEK_PU.put(pk, pu); SEEK_PU_MS.put(pk, Long.valueOf(nowMs)); }
             jlog("PU_NEW " + CHANNELS[idx][1] + " pb=" + pb);
         } else {
@@ -271,7 +283,11 @@ public class Ysp extends Spider {
         if (b == null) {
             synchronized (SEEK_PU) { SEEK_PU.remove(pk); SEEK_PU_MS.remove(pk); }
             pu = freshPlayurl(idx, pb);
-            if (pu == null) return null;
+            if (pu == null) {
+                synchronized (PU_FAIL) { PU_FAIL.put(pk, Long.valueOf(System.currentTimeMillis())); }
+                return null;
+            }
+            synchronized (PU_FAIL) { PU_FAIL.remove(pk); }
             synchronized (SEEK_PU) { SEEK_PU.put(pk, pu); SEEK_PU_MS.put(pk, Long.valueOf(System.currentTimeMillis())); }
             jlog("PU_REFRESH " + CHANNELS[idx][1] + " pb=" + pb);
             b = fetchUrlBytesRetry(pu, 2);
@@ -684,6 +700,8 @@ public class Ysp extends Spider {
     };
     private static final java.util.Map<String, Long> SEEK_PU_MS = new java.util.HashMap<String, Long>();
     private static final long SEEK_PU_TTL_MS = 600000L;
+    private static final java.util.Map<String, Long> PU_FAIL = new java.util.HashMap<String, Long>();
+    private static final long PU_FAIL_TTL_MS = 30000L;
 
     private static long stOf(String[] seg) {
         if (seg == null || seg.length < 1) return -1L;
@@ -851,16 +869,15 @@ public class Ysp extends Spider {
         synchronized (PROG_PL) { String c0 = PROG_PL.get(key); if (c0 != null) return c0; }
         double dur = 5.28;
         String[] w = fetchSeekPlaylist(idx, pb);
-        if (w != null) {
-            java.util.List<String[]> segs = parsePlaylist(w[0], w[1]);
-            java.util.List<Double> ds = new java.util.ArrayList<Double>();
-            for (int i = 0; i < segs.size(); i++) {
-                try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) {}
-            }
-            if (!ds.isEmpty()) {
-                java.util.Collections.sort(ds);
-                dur = ds.get(ds.size() / 2).doubleValue();
-            }
+        if (w == null) { jlog("PROGPL_NOSRC " + idx + " pb=" + pb + " pe=" + pe); return null; }
+        java.util.List<String[]> segs = parsePlaylist(w[0], w[1]);
+        java.util.List<Double> ds = new java.util.ArrayList<Double>();
+        for (int i = 0; i < segs.size(); i++) {
+            try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) {}
+        }
+        if (!ds.isEmpty()) {
+            java.util.Collections.sort(ds);
+            dur = ds.get(ds.size() / 2).doubleValue();
         }
         if (dur < 2 || dur > 15) dur = 5.28;
         int count = (int) Math.floor((pe - pb) / dur);
