@@ -363,6 +363,7 @@ public class Ysp extends Spider {
             byte[] b2 = fetchUrlBytesRetry(sub, 2);
             if (b2 == null) return null;
             txt = new String(b2, java.nio.charset.Charset.forName("UTF-8"));
+            if (txt.contains("#EXT-X-KEY:")) drm = true;
             pu = sub;
         }
         return new String[]{txt, pu, drm ? "1" : "0"};
