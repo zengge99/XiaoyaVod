@@ -42,7 +42,7 @@ public class Ysp extends Spider {
     private static volatile ServerSocket proxyServer = null;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
-    private static final String SO_VER = "20261203d";
+    private static final String SO_VER = "20261203e";
     private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
     private static volatile long lastServerOkMs = 0;
@@ -482,7 +482,7 @@ public class Ysp extends Spider {
                 if (seg == null) { jlog("SEG_MISS " + idx + " s=" + seq + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
                 boolean drm = cs.isDrm() || (idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]));
                 jlog("SEG " + idx + " s=" + seq + " -> " + seg.seq + "@" + seg.pdt + " drm=" + drm);
-                byte[] raw = fetchUrlBytesRetry(seg.url, 4);
+                byte[] raw = fetchUrlBytesRetry(seg.url, 10);
                 if (raw != null && drm) {
                     String name = replaySegName(idx, seg.url, seg.pdt);
                     try {
