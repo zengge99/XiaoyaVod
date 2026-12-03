@@ -579,7 +579,7 @@ public class Ysp extends Spider {
     private static final Object SEG_LOCK = new Object();
     private static final java.util.Map<String, java.util.List<String[]>> SEG_CACHE = new java.util.HashMap<String, java.util.List<String[]>>();
     private static final java.util.Map<String, long[]> SEG_STATE = new java.util.HashMap<String, long[]>();
-    private static final java.util.Map<String, String> SEG_LASTURL = new java.util.HashMap<String, String>();
+    private static final java.util.Map<String, java.util.LinkedHashMap<String, Boolean>> SEG_RECENT = new java.util.HashMap<String, java.util.LinkedHashMap<String, Boolean>>();
     private static final java.util.Map<String, java.util.LinkedHashMap<Long, String>> SEG_MEMO = new java.util.HashMap<String, java.util.LinkedHashMap<Long, String>>();
 
     private static long[] stateOf(int idx) {
@@ -590,12 +590,40 @@ public class Ysp extends Spider {
         }
     }
 
-    private static String lastUrlOf(int idx) {
-        synchronized (SEG_LOCK) { return SEG_LASTURL.get("u" + idx); }
+    private static String keyOf(String url) {
+        if (url == null) return "";
+        int q = url.indexOf('?');
+        String p = q >= 0 ? url.substring(0, q) : url;
+        int sl = p.lastIndexOf('/');
+        return sl >= 0 ? p.substring(sl + 1) : p;
     }
 
-    private static void setLastUrl(int idx, String u) {
-        synchronized (SEG_LOCK) { SEG_LASTURL.put("u" + idx, u); }
+    private static java.util.LinkedHashMap<String, Boolean> recentOf(int idx) {
+        synchronized (SEG_LOCK) {
+            java.util.LinkedHashMap<String, Boolean> m = SEG_RECENT.get("r" + idx);
+            if (m == null) {
+                m = new java.util.LinkedHashMap<String, Boolean>(32, 0.75f, true) {
+                    protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> e) { return size() > 48; }
+                };
+                SEG_RECENT.put("r" + idx, m);
+            }
+            return m;
+        }
+    }
+
+    private static boolean wasServed(int idx, String key) {
+        java.util.LinkedHashMap<String, Boolean> m = recentOf(idx);
+        synchronized (m) { return m.containsKey(key); }
+    }
+
+    private static void markServed(int idx, String key) {
+        java.util.LinkedHashMap<String, Boolean> m = recentOf(idx);
+        synchronized (m) { m.put(key, Boolean.TRUE); }
+    }
+
+    private static void clearServed(int idx) {
+        java.util.LinkedHashMap<String, Boolean> m = recentOf(idx);
+        synchronized (m) { m.clear(); }
     }
 
     private static java.util.LinkedHashMap<Long, String> memoOf(int idx) {
@@ -631,11 +659,13 @@ public class Ysp extends Spider {
         return best;
     }
 
-    private static int nextAfter(java.util.List<String[]> segs, long lastSt, String lastUrl) {
+    private static int nextAfter(int idx, java.util.List<String[]> segs, long lastSt, String lastKey) {
         for (int i = 0; i < segs.size(); i++) {
             long st = stOf(segs.get(i));
             if (st <= lastSt) continue;
-            if (lastUrl != null && lastUrl.equals(segs.get(i)[2])) continue;
+            String k = keyOf(segs.get(i)[2]);
+            if (lastKey != null && lastKey.length() > 0 && lastKey.equals(k)) continue;
+            if (wasServed(idx, k)) continue;
             return i;
         }
         return -1;
@@ -687,8 +717,7 @@ public class Ysp extends Spider {
             java.util.List<String[]> cur = SEG_CACHE.get(key);
             if (cur != null && !cur.isEmpty()) {
                 long lo = stOf(cur.get(0));
-                long hi = stOf(cur.get(cur.size() - 1));
-                if (t >= lo - 5 && t <= hi + 40) return cur;
+                if (t >= lo - 900 && t <= lo + 900) return cur;
             }
         }
         return null;
@@ -704,88 +733,101 @@ public class Ysp extends Spider {
             String[] w = fetchSeekPlaylist(idx, t);
             if (w == null) return null;
             java.util.List<String[]> raw = parsePlaylist(w[0], w[1]);
+            long winSt = 0L;
+            for (int i = 0; i < raw.size(); i++) { long st = starttimeOf(raw.get(i)[2]); if (st > 0) { winSt = st; break; } }
+            if (winSt <= 0) winSt = t;
             java.util.List<String[]> ok = new java.util.ArrayList<String[]>();
+            java.util.LinkedHashMap<String, Boolean> seen = new java.util.LinkedHashMap<String, Boolean>();
+            int dropped = 0;
             for (int i = 0; i < raw.size(); i++) {
-                long st = starttimeOf(raw.get(i)[2]);
-                if (st > 0) ok.add(new String[]{ String.valueOf(st), raw.get(i)[1], raw.get(i)[2] });
+                String u = raw.get(i)[2];
+                String k = keyOf(u);
+                if (k.length() == 0) { dropped++; continue; }
+                if (seen.containsKey(k)) { dropped++; continue; }
+                seen.put(k, Boolean.TRUE);
+                ok.add(new String[]{ String.valueOf(winSt), raw.get(i)[1], u });
             }
-            if (ok.isEmpty()) return null;
-            for (int i = 1; i < ok.size(); i++) {
-                String[] v = ok.get(i);
-                long vs = stOf(v);
-                int j = i - 1;
-                while (j >= 0 && stOf(ok.get(j)) > vs) { ok.set(j + 1, ok.get(j)); j--; }
-                ok.set(j + 1, v);
-            }
-            java.util.List<String[]> dd = new java.util.ArrayList<String[]>();
-            long prevSt = Long.MIN_VALUE;
-            String prevUrl = null;
-            for (int i = 0; i < ok.size(); i++) {
-                String[] e = ok.get(i);
-                long st = stOf(e);
-                String u = e[2];
-                if (st <= prevSt) continue;
-                if (prevUrl != null && prevUrl.equals(u)) continue;
-                dd.add(e);
-                prevSt = st;
-                prevUrl = u;
-            }
-            if (dd.size() != ok.size()) jlog("PLSEG_DEDUP " + idx + " " + ok.size() + "->" + dd.size());
-            ok = dd;
             if (ok.isEmpty()) return null;
             synchronized (SEG_LOCK) { SEG_CACHE.put(key, ok); }
-            long d0 = ok.size() > 1 ? stOf(ok.get(1)) - stOf(ok.get(0)) : -1;
-            jlog("PLSEG " + idx + " t=" + t + " n=" + ok.size() + " first=" + stOf(ok.get(0))
-                + " last=" + stOf(ok.get(ok.size() - 1)) + " d0=" + d0);
+            jlog("PLSEG " + idx + " t=" + t + " n=" + ok.size() + " win=" + winSt + " drop=" + dropped
+                + " k0=" + keyOf(ok.get(0)[2]) + " k1=" + keyOf(ok.get(ok.size() - 1)[2]));
             return ok;
         }
+    }
+
+    private static int indexOfKey(java.util.List<String[]> segs, String key) {
+        if (key == null || key.length() == 0) return -1;
+        for (int i = 0; i < segs.size(); i++) if (key.equals(keyOf(segs.get(i)[2]))) return i;
+        return -1;
+    }
+
+    private static int firstUnservedFrom(int idx, java.util.List<String[]> segs, int from) {
+        for (int i = (from < 0 ? 0 : from); i < segs.size(); i++) {
+            String k = keyOf(segs.get(i)[2]);
+            if (!wasServed(idx, k)) return i;
+        }
+        return -1;
+    }
+
+    private static int byClock(java.util.List<String[]> segs, long t) {
+        long cur = stOf(segs.get(0));
+        if (cur <= 0) return -1;
+        for (int i = 0; i < segs.size(); i++) {
+            double d = 5.0;
+            try { d = Double.parseDouble(segs.get(i)[1]); } catch (Throwable ignore) {}
+            if (t < cur + (long) Math.round(d)) return i;
+            cur += (long) Math.round(d);
+        }
+        return segs.size() - 1;
     }
 
     private static String psegByTime(int idx, long t) {
         synchronized (segFetchLock(idx)) {
             long[] state = stateOf(idx);
             long lastT = state[0];
-            long lastSt = state[1];
             java.util.LinkedHashMap<Long, String> memo = memoOf(idx);
             if (lastT > 0 && Math.abs(t - lastT) <= 1) {
                 String hit;
                 synchronized (memo) { hit = memo.get(Long.valueOf(t)); }
-                if (hit != null) { jlog("PSEG_REUSE " + idx + " t=" + t); return hit; }
+                if (hit != null) { jlog("PSEG_REUSE " + idx + " t=" + t + " key=" + keyOf(hit)); return hit; }
             }
             java.util.List<String[]> segs = segList(idx, t);
             if (segs == null || segs.isEmpty()) return null;
-            double dur = medianDur(segs);
+            String lastKey = "";
+            if (lastT > 0) { synchronized (memo) { String lu = memo.get(Long.valueOf(lastT)); if (lu != null) lastKey = keyOf(lu); } }
             long d = lastT > 0 ? t - lastT : Long.MIN_VALUE / 4;
-            int pick = -1;
             String mode;
-            if (lastSt > 0 && d > 1 && d <= (long) (dur * 1.6 + 0.5)) {
+            int pick = -1;
+            if (lastT > 0 && (d < -1 || d > 90)) { clearServed(idx); lastKey = ""; }
+            if (lastKey.length() > 0) {
                 mode = "adv";
-                pick = nextAfter(segs, lastSt, lastUrlOf(idx));
+                int li = indexOfKey(segs, lastKey);
+                pick = firstUnservedFrom(idx, segs, li >= 0 ? li + 1 : 0);
                 if (pick < 0) {
                     dropSegCache(idx);
                     segs = segList(idx, t);
                     if (segs == null || segs.isEmpty()) { jlog("PSEG_TAIL " + idx + " t=" + t); return null; }
-                    pick = nextAfter(segs, lastSt, lastUrlOf(idx));
-                    if (pick < 0) { jlog("PSEG_TAIL " + idx + " t=" + t + " last=" + stOf(segs.get(segs.size() - 1))); return null; }
+                    li = indexOfKey(segs, lastKey);
+                    pick = firstUnservedFrom(idx, segs, li >= 0 ? li + 1 : 0);
                 }
+                if (pick < 0) { jlog("PSEG_TAIL " + idx + " t=" + t + " n=" + segs.size()); return null; }
             } else {
                 mode = "seek";
-                pick = bestBefore(segs, t + 2);
+                pick = byClock(segs, t);
                 if (pick < 0) pick = 0;
-                String lu = lastUrlOf(idx);
-                long stPick = stOf(segs.get(pick));
-                if (lastSt > 0 && t >= lastT && (stPick <= lastSt || (lu != null && lu.equals(segs.get(pick)[2])))) {
-                    int nx = nextAfter(segs, lastSt, lu);
+                String pk = keyOf(segs.get(pick)[2]);
+                if (wasServed(idx, pk)) {
+                    int nx = firstUnservedFrom(idx, segs, pick + 1);
                     if (nx >= 0) pick = nx;
                 }
             }
             String[] sel = segs.get(pick);
-            long stSel = stOf(sel);
+            String kSel = keyOf(sel[2]);
             state[0] = t;
-            state[1] = stSel;
-            setLastUrl(idx, sel[2]);
+            state[1] = stOf(sel);
+            markServed(idx, kSel);
             synchronized (memo) { memo.put(Long.valueOf(t), sel[2]); }
-            jlog("PSEG_PICK " + idx + " t=" + t + " st=" + stSel + " gap=" + (t - stSel) + " i=" + pick + "/" + segs.size() + " m=" + mode);
+            jlog("PSEG_PICK " + idx + " t=" + t + " win=" + stOf(sel) + " i=" + pick + "/" + segs.size() + " m=" + mode + " key=" + kSel);
             return sel[2];
         }
     }
