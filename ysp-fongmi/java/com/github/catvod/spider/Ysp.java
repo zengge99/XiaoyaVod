@@ -20,6 +20,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.io.FileOutputStream;
 import java.io.ByteArrayOutputStream;
 import com.ysp.tv.player.YspDrm;
+import com.ysp.tv.catchup.CatchupManager;
+import com.ysp.tv.catchup.CatchupSession;
+import com.ysp.tv.catchup.Seg;
+import com.ysp.tv.catchup.Window;
+import com.ysp.tv.catchup.WindowParser;
+import com.ysp.tv.catchup.WindowSource;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
@@ -36,20 +42,26 @@ public class Ysp extends Spider {
     private static volatile ServerSocket proxyServer = null;
     private static final Map<String, String> PROXY_MAP = new ConcurrentHashMap<String, String>();
     private static volatile boolean proxyStarted = false;
-    private static final String SO_VER = "20261130a";
+    private static final String SO_VER = "20261203a";
     private static String soTag = null;
     private static volatile long serverOffsetSec = 0;
     private static volatile long lastServerOkMs = 0;
     private static volatile long lastServerTryMs = 0;
     private static final String[] ENC_CNLID = {"2027248701","2027248801","2027248901","2027249001","2027249401","2029810301"};
 
-    // ===== 时移/回放（playbacktime + 滚动窗口） =====
-    private static final int SEEK_LAG_SEC = 20;
-    private static final int SEEK_WINDOW_SEGS = 40;
-    private static final int SEEK_PLAYLIST_SEGS = 10;
-    private static final long SEEK_REFETCH_MS = 1200;
+    // ===== 回看/时移：全局片号 + 每片 PDT（实现见 com.ysp.tv.catchup） =====
     private static final long TIMESHIFT_WINDOW_MS = 24L * 3600L * 1000L;
-    private static final Map<String, SeekState> SEEK_MAP = new ConcurrentHashMap<String, SeekState>();
+    private static final long EDGE_LAG_SEC = 20L;
+    private static final long MAX_CATCHUP_SEC = 4L * 3600L;
+    private static final long PU_TTL_MS = 90000L;
+    private static final Map<Integer, String> PU_URL = new ConcurrentHashMap<Integer, String>();
+    private static final Map<Integer, Long> PU_MS = new ConcurrentHashMap<Integer, Long>();
+    private static final Map<Integer, long[]> WIN_COOLDOWN = new ConcurrentHashMap<Integer, long[]>();
+    private static final Map<Integer, Integer> WIN_FAIL_N = new ConcurrentHashMap<Integer, Integer>();
+    private static final WindowSource WINDOW_SOURCE = new WindowSource() {
+        public Window fetch(int idx, long playbacktime) { return Ysp.fetchWindow(idx, playbacktime); }
+    };
+    private static final CatchupManager CATCHUP = new CatchupManager(WINDOW_SOURCE);
 
     private static boolean isEncrypted(String cnlid) {
         for (int i = 0; i < ENC_CNLID.length; i++) if (ENC_CNLID[i].equals(cnlid)) return true;
@@ -273,84 +285,43 @@ public class Ysp extends Spider {
         return null;
     }
 
-    private static String[] fetchSeekPlaylist(int idx, long pb) {
-        String pk = idx + ":" + pb;
-        int ci = (idx >= 0 ? idx : 0) & 63;
-        synchronized (PU_FAIL) {
-            long until = PU_FAIL_CH[ci];
-            if (until > System.currentTimeMillis()) return null;
+    private static String playurlFor(int idx, long playbacktime) {
+        Integer k = Integer.valueOf(idx);
+        long now = System.currentTimeMillis();
+        String u = PU_URL.get(k);
+        Long ms = PU_MS.get(k);
+        if (u != null && ms != null && now - ms.longValue() < PU_TTL_MS) return u;
+        u = freshPlayurl(idx, playbacktime);
+        if (u == null) return null;
+        // revoi 是一次性 token，不复用
+        if (u.indexOf("revoi=") < 0) {
+            PU_URL.put(k, u);
+            PU_MS.put(k, Long.valueOf(now));
         }
-        synchronized (PU_FAIL) {
-            Long fms = PU_FAIL.get(pk);
-            if (fms != null) {
-                long fage = System.currentTimeMillis() - fms.longValue();
-                if (fage >= 0 && fage < PU_FAIL_TTL_MS) { jlog("PU_FAILHIT " + idx + " pb=" + pb); return null; }
-                PU_FAIL.remove(pk);
-            }
-        }
-        String pu = null;
-        long hitAge = -1L;
-        long nowMs = System.currentTimeMillis();
-        synchronized (SEEK_PU) {
-            String v = SEEK_PU.get(pk);
-            Long ms = SEEK_PU_MS.get(pk);
-            if (v != null && ms != null) {
-                long age = nowMs - ms.longValue();
-                if (age >= 0 && age < SEEK_PU_TTL_MS) { pu = v; hitAge = age; }
-            }
-        }
-        if (pu == null) {
-            pu = freshPlayurl(idx, pb);
-            if (pu == null) {
-                long now2 = System.currentTimeMillis();
-                synchronized (PU_FAIL) {
-                    PU_FAIL.put(pk, Long.valueOf(now2));
-                    int n = PU_FAIL_N[ci];
-                    long prev = PU_FAIL_CH[ci] - (long) backoffMs(n);
-                    if (prev > 0 && now2 - prev < 300000L) n = Math.min(n + 1, 4); else n = 1;
-                    PU_FAIL_N[ci] = n;
-                    PU_FAIL_CH[ci] = now2 + backoffMs(n);
-                    jlog("PU_FAILSET " + idx + " pb=" + pb + " n=" + n + " backoff=" + (backoffMs(n) / 1000) + "s");
-                }
-                return null;
-            }
-            synchronized (PU_FAIL) { PU_FAIL.remove(pk); PU_FAIL_CH[ci] = 0L; PU_FAIL_N[ci] = 0; }
-            synchronized (SEEK_PU) { SEEK_PU.put(pk, pu); SEEK_PU_MS.put(pk, Long.valueOf(nowMs)); }
-            jlog("PU_NEW " + CHANNELS[idx][1] + " pb=" + pb);
-        } else {
-            jlog("PU_HIT " + CHANNELS[idx][1] + " pb=" + pb + " age=" + hitAge);
-        }
+        return u;
+    }
+
+    private static Window fetchWindow(int idx, long pt) {
+        if (idx < 0 || idx >= CHANNELS.length || pt <= 0) return null;
+        Integer k = Integer.valueOf(idx);
+        long now = System.currentTimeMillis();
+        long[] cd = WIN_COOLDOWN.get(k);
+        if (cd != null && cd[0] > now) return null;
+        String pu = playurlFor(idx, pt);
+        if (pu == null) { markWinFail(idx); return null; }
         byte[] b = fetchUrlBytesRetry(pu, 2);
         if (b == null) {
-            synchronized (SEEK_PU) { SEEK_PU.remove(pk); SEEK_PU_MS.remove(pk); }
-            pu = freshPlayurl(idx, pb);
-            if (pu == null) {
-                long now2 = System.currentTimeMillis();
-                synchronized (PU_FAIL) {
-                    PU_FAIL.put(pk, Long.valueOf(now2));
-                    int n = PU_FAIL_N[ci];
-                    long prev = PU_FAIL_CH[ci] - (long) backoffMs(n);
-                    if (prev > 0 && now2 - prev < 300000L) n = Math.min(n + 1, 4); else n = 1;
-                    PU_FAIL_N[ci] = n;
-                    PU_FAIL_CH[ci] = now2 + backoffMs(n);
-                    jlog("PU_FAILSET " + idx + " pb=" + pb + " n=" + n + " backoff=" + (backoffMs(n) / 1000) + "s");
-                }
-                return null;
-            }
-            synchronized (PU_FAIL) { PU_FAIL.remove(pk); PU_FAIL_CH[ci] = 0L; PU_FAIL_N[ci] = 0; }
-            synchronized (SEEK_PU) { SEEK_PU.put(pk, pu); SEEK_PU_MS.put(pk, Long.valueOf(System.currentTimeMillis())); }
-            jlog("PU_REFRESH " + CHANNELS[idx][1] + " pb=" + pb);
-            b = fetchUrlBytesRetry(pu, 2);
+            PU_URL.remove(k); PU_MS.remove(k);
+            pu = playurlFor(idx, pt);
+            if (pu != null) b = fetchUrlBytesRetry(pu, 2);
         }
-        if (b == null) return null;
+        if (b == null) { markWinFail(idx); return null; }
         String txt = new String(b, java.nio.charset.Charset.forName("UTF-8"));
-        if (txt.indexOf("#EXTM3U") < 0) return null;
-        boolean drm = txt.contains("#EXT-X-KEY:METHOD=SM4");
-        jlog("PLURL " + pu);
-        jlog("RAWPL " + CHANNELS[idx][1] + " pb=" + pb + " drm=" + drm + " key=" + txt.contains("#EXT-X-KEY") + " map=" + txt.contains("#EXT-X-MAP"));
+        if (txt.indexOf("#EXTM3U") < 0) { markWinFail(idx); return null; }
+        boolean drm = txt.indexOf("#EXT-X-KEY") >= 0;
         if (txt.indexOf("#EXT-X-STREAM-INF") >= 0) {
-            String[] lines = txt.split("\n");
             String sub = null;
+            String[] lines = txt.split("\n");
             for (int i = 0; i < lines.length && sub == null; i++) {
                 if (lines[i].trim().startsWith("#EXT-X-STREAM-INF")) {
                     for (int j = i + 1; j < lines.length; j++) {
@@ -359,106 +330,38 @@ public class Ysp extends Spider {
                     }
                 }
             }
-            if (sub == null) return null;
+            if (sub == null) { markWinFail(idx); return null; }
             byte[] b2 = fetchUrlBytesRetry(sub, 2);
-            if (b2 == null) return null;
+            if (b2 == null) { markWinFail(idx); return null; }
             txt = new String(b2, java.nio.charset.Charset.forName("UTF-8"));
-            if (txt.contains("#EXT-X-KEY:")) drm = true;
+            drm = drm || txt.indexOf("#EXT-X-KEY") >= 0;
             pu = sub;
         }
-        return new String[]{txt, pu, drm ? "1" : "0"};
+        Window w = WindowParser.parse(txt, pu, drm);
+        if (w == null) { markWinFail(idx); return null; }
+        WIN_COOLDOWN.remove(k);
+        WIN_FAIL_N.remove(k);
+        jlog("WIN " + CHANNELS[idx][1] + " pt=" + pt + " n=" + w.segs.size()
+            + " s0=" + w.first().seq + " pdt0=" + w.first().pdt + " drm=" + w.drm);
+        return w;
     }
 
-    private static String seekPlaylist(int idx, String key, long startPb) {
+    private static void markWinFail(int idx) {
+        Integer k = Integer.valueOf(idx);
+        int n = WIN_FAIL_N.containsKey(k) ? WIN_FAIL_N.get(k).intValue() + 1 : 1;
+        if (n > 4) n = 4;
+        WIN_FAIL_N.put(k, Integer.valueOf(n));
+        long cd = backoffMs(n);
+        WIN_COOLDOWN.put(k, new long[]{System.currentTimeMillis() + cd});
+        jlog("WIN_FAIL " + idx + " n=" + n + " cd=" + (cd / 1000) + "s");
+    }
+
+    /** DRM 分片名：<cnlid>_dlna-<真实分片起点秒>.ts */
+    private static String replaySegName(int idx, long segStart) {
         if (idx < 0 || idx >= CHANNELS.length) return null;
-        refreshServerTime();
-        SeekState st = SEEK_MAP.get(key);
-        if (st == null) {
-            st = new SeekState(startPb);
-            SEEK_MAP.put(key, st);
-            while (SEEK_MAP.size() > 8) {
-                String oldest = null;
-                long oms = Long.MAX_VALUE;
-                for (java.util.Map.Entry<String, SeekState> e : SEEK_MAP.entrySet()) {
-                    if (e.getValue().startedMs < oms) { oms = e.getValue().startedMs; oldest = e.getKey(); }
-                }
-                if (oldest == null) break;
-                SEEK_MAP.remove(oldest);
-            }
-        }
-        boolean needFetch;
-        synchronized (st) {
-            long nowMs0 = System.currentTimeMillis();
-            needFetch = st.segs.isEmpty() || nowMs0 - st.lastFetchMs >= SEEK_REFETCH_MS;
-            if (needFetch) st.lastFetchMs = nowMs0;
-        }
-        if (needFetch) {
-            long nowMs = System.currentTimeMillis();
-            long elapsed = (nowMs - st.startedMs) / 1000;
-            long pb = startPb + elapsed;
-            long edge = nowMs / 1000 + serverOffsetSec - SEEK_LAG_SEC;
-            if (pb > edge) pb = edge;
-            String[] got = fetchSeekPlaylist(idx, pb);
-            if (got != null) {
-                st.drm = "1".equals(got[2]);
-                java.util.List<String[]> segs = parsePlaylist(got[0], got[1]);
-                synchronized (st) {
-                    for (int i = 0; i < segs.size(); i++) {
-                        String[] s = segs.get(i);
-                        String k = (s[0] != null && s[0].length() > 0) ? ("pdt:" + s[0]) : ("u:" + s[2]);
-                        if (!st.segs.containsKey(k)) {
-                            st.seq++;
-                            st.segs.put(k, new String[]{String.valueOf(st.seq), s[1], s[0], s[2]});
-                        }
-                    }
-                    while (st.segs.size() > SEEK_WINDOW_SEGS) {
-                        java.util.Iterator<String> it = st.segs.keySet().iterator();
-                        if (it.hasNext()) { it.next(); it.remove(); }
-                    }
-                }
-            } else {
-                jlog("SEEK_EMPTY " + CHANNELS[idx][1] + " pb=" + pb);
-            }
-        }
-        synchronized (st) {
-            if (st.segs.isEmpty()) return null;
-            java.util.List<String[]> all = new java.util.ArrayList<String[]>(st.segs.values());
-            int from = Math.max(0, all.size() - SEEK_PLAYLIST_SEGS);
-            double target = 4.0;
-            for (int i = from; i < all.size(); i++) {
-                try { target = Math.max(target, Double.parseDouble(all.get(i)[1])); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;}
-            }
-            StringBuilder sb = new StringBuilder();
-            sb.append("#EXTM3U\n#EXT-X-VERSION:3\n");
-            sb.append("#EXT-X-TARGETDURATION:").append((long) Math.ceil(target)).append("\n");
-            sb.append("#EXT-X-MEDIA-SEQUENCE:").append(all.get(from)[0]).append("\n");
-            for (int i = from; i < all.size(); i++) {
-                String[] s = all.get(i);
-                if (s[2] != null && s[2].length() > 0) sb.append("#EXT-X-PROGRAM-DATE-TIME:").append(s[2]).append("\n");
-                sb.append("#EXTINF:").append(s[1]).append(",\n");
-                sb.append("http://127.0.0.1:").append(proxyPort).append("/abs/").append(idx).append("/").append(st.drm ? "1" : "0").append("/").append(b64url(s[3])).append("\n");
-            }
-            return sb.toString();
-        }
-    }
-
-    private static final class SeekState {
-        final long startPb;
-        final long startedMs;
-        long lastFetchMs = 0;
-        long seq = 0;
-        final java.util.LinkedHashMap<String, String[]> segs = new java.util.LinkedHashMap<String, String[]>();
-        boolean drm = false;
-        SeekState(long startPb) { this.startPb = startPb; this.startedMs = System.currentTimeMillis(); }
-    }
-
-    private static String replaySegName(int idx, String url) {
-        String sid = queryParam(url.indexOf('?') >= 0 ? url.substring(url.indexOf('?') + 1) : "", "sid");
-        String st = queryParam(url.indexOf('?') >= 0 ? url.substring(url.indexOf('?') + 1) : "", "starttime");
-        if (sid == null && idx >= 0 && idx < CHANNELS.length) sid = CHANNELS[idx][2];
-        if (sid == null || sid.length() < 8) return null;
-        if (st == null) st = String.valueOf(System.currentTimeMillis() / 1000);
-        return sid + "_dlna-" + st + ".ts";
+        String sid = CHANNELS[idx][2];
+        if (sid == null || sid.length() < 8 || segStart <= 0) return null;
+        return sid + "_dlna-" + segStart + ".ts";
     }
 
     private static String[] m3u8AndDir(int idx, boolean force) {
@@ -489,32 +392,6 @@ public class Ysp extends Spider {
             String path = target.startsWith("/") ? target.substring(1) : target;
             byte[] body;
             String ctype = "application/vnd.apple.mpegurl";
-            if (path.startsWith("abs/")) {
-                String rest = path.substring(4);
-                int p1 = rest.indexOf('/');
-                int p2 = p1 >= 0 ? rest.indexOf('/', p1 + 1) : -1;
-                String au;
-                boolean drm = false;
-                int idx = -1;
-                if (p1 > 0 && p2 > p1) {
-                    try { idx = Integer.parseInt(rest.substring(0, p1)); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
-                    drm = "1".equals(rest.substring(p1 + 1, p2));
-                    au = unb64url(rest.substring(p2 + 1));
-                } else au = unb64url(rest);
-                byte[] raw = fetchUrlBytesRetry(au, 3);
-                if (raw != null && drm) {
-                    String name = replaySegName(idx, au);
-                    boolean sup = name != null && YspDrm.INSTANCE.supportsSegmentName(name);
-                    if (sup) {
-                        byte[] dec = YspDrm.INSTANCE.decrypt(raw, name);
-                        boolean same = dec == null || dec == raw || (dec.length == raw.length && java.util.Arrays.equals(dec, raw));
-                        if (!same) raw = dec;
-                        jlog("ABS_DRM " + (idx >= 0 ? CHANNELS[idx][1] : "?") + " name=" + name + " applied=" + (!same) + " n=" + raw.length);
-                    } else jlog("ABS_DRM_UNSUP " + (idx >= 0 ? CHANNELS[idx][1] : "?") + " name=" + name);
-                }
-                if (raw == null) jlog("ABS_FAIL " + au.substring(0, Math.min(80, au.length())));
-                sendHttp(c, raw != null ? raw : new byte[0], "video/mp2t"); return;
-            }
             if (path.startsWith("ts/")) {
                 try {
                     String rest = path.substring(3);
@@ -550,64 +427,47 @@ public class Ysp extends Spider {
                 if (tStr != null) { try { tms = Long.parseLong(tStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                 if (tms <= 0L) tms = System.currentTimeMillis();
                 refreshServerTime();
+                long edge = System.currentTimeMillis() / 1000L + serverOffsetSec - EDGE_LAG_SEC;
                 long sec = tms / 1000L;
-                long edge = System.currentTimeMillis() / 1000L + serverOffsetSec - 20L;
                 if (sec > edge) sec = edge;
+                if (sec < edge - TIMESHIFT_WINDOW_MS / 1000L) sec = edge - TIMESHIFT_WINDOW_MS / 1000L;
                 String out = "{\"url\":\"http://127.0.0.1:" + proxyPort + "/live/" + idx + ".m3u8?pb=" + sec
-                    + "\",\"format\":\"application/x-mpegURL\"}";
+                    + "&pe=" + edge + "\",\"format\":\"application/x-mpegURL\"}";
                 jlog("SEEKREQ " + idx + " t=" + sec);
                 sendHttp(c, out.getBytes("UTF-8"), "application/json; charset=utf-8"); return;
             }
-            if (path.startsWith("pseg/")) {
+            if (path.startsWith("seg/")) {
                 int idx = -1;
-                String ip = path.substring(5);
+                String ip = path.substring(4);
                 int dot = ip.indexOf('.');
                 if (dot > 0) ip = ip.substring(0, dot);
                 try { idx = Integer.parseInt(ip); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
-                long t = 0L;
-                YspDrm.Params prm = new YspDrm.Params();
-                String pxStr = queryParam(query, "px");
-                if (pxStr != null) { try { prm.prefix = Integer.parseInt(pxStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
-                String trStr = queryParam(query, "tr");
-                if (trStr != null) { try { prm.trim = Integer.parseInt(trStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
-                String gpStr = queryParam(query, "gp");
-                if (gpStr != null) { try { prm.gap = Integer.parseInt(gpStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
-                String ntStr = queryParam(query, "nt");
-                if (ntStr != null) { try { prm.types = Integer.parseInt(ntStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
-                String drStr = queryParam(query, "dr");
-                if (drStr != null) {
-                    try { prm.mode = Integer.parseInt(drStr); jlog("DRM_MODE " + prm.mode); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
-                }
+                long seq = -1L, t = 0L, pb = 0L, pe = 0L;
+                String sStr = queryParam(query, "s");
+                if (sStr != null) { try { seq = Long.parseLong(sStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
                 String tStr = queryParam(query, "t");
                 if (tStr != null) { try { t = Long.parseLong(tStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
-                String real = (idx >= 0 && t > 0) ? psegByTime(idx, t) : null;
-                if (real == null && idx >= 0 && t > 0 && !psegTailed(idx)) {
-                    dropSegCache(idx);
-                    try { Thread.sleep(150L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-                    real = psegByTime(idx, t);
-                    if (real != null) jlog("PSEG_RETRY_OK " + idx + " t=" + t);
-                }
-                if (real == null) { jlog("PSEG_MISS " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
-                Boolean segDrm = drmOf(idx);
-                boolean drm = segDrm != null ? segDrm.booleanValue()
-                        : (idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]));
-                jlog("PSEG_URL " + idx + " " + real);
-                byte[] praw = fetchUrlBytesRetry(real, 3);
-                if (praw != null && drm) {
-                    String name = replaySegName(idx, real);
+                String pbStr = queryParam(query, "pb");
+                if (pbStr != null) { try { pb = Long.parseLong(pbStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
+                String peStr = queryParam(query, "pe");
+                if (peStr != null) { try { pe = Long.parseLong(peStr); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;} }
+                CatchupSession cs = CATCHUP.session(idx, pb, pe);
+                Seg seg = cs != null ? cs.resolve(seq, t) : null;
+                if (seg == null) { jlog("SEG_MISS " + idx + " s=" + seq + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
+                boolean drm = cs.isDrm() || (idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]));
+                jlog("SEG " + idx + " s=" + seq + " -> " + seg.seq + "@" + seg.pdt + " drm=" + drm);
+                byte[] raw = fetchUrlBytesRetry(seg.url, 3);
+                if (raw != null && drm) {
+                    String name = replaySegName(idx, seg.pdt);
                     if (name != null && YspDrm.INSTANCE.supportsSegmentName(name)) {
-                        int rawScore = tsSyncScore(praw);
-                        byte[] dec = YspDrm.INSTANCE.decrypt(praw, name, prm);
-                        boolean same = dec == null || dec == praw || (dec.length == praw.length && java.util.Arrays.equals(dec, praw));
-                        if (!same) praw = dec;
-                        jlog("PSEG_DRM " + idx + " name=" + name + " applied=" + (!same) + " raw=" + rawScore + " n=" + praw.length);
-                    } else jlog("PSEG_DRM_UNSUP " + idx);
-                } else if (praw != null) {
-                    jlog("PSEG_PLAIN " + idx + " t=" + t);
+                        byte[] dec = YspDrm.INSTANCE.decrypt(raw, name);
+                        boolean same = dec == null || dec == raw || (dec.length == raw.length && java.util.Arrays.equals(dec, raw));
+                        if (!same) raw = dec;
+                        jlog("SEG_DRM " + idx + " name=" + name + " applied=" + (!same) + " n=" + raw.length);
+                    } else jlog("SEG_DRM_UNSUP " + idx + " name=" + name);
                 }
-                if (praw == null) { jlog("PSEG_FAIL " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
-                jlog("PSEG " + idx + " t=" + t + " drm=" + drm + " n=" + praw.length);
-                sendHttp(c, praw, "video/mp2t"); return;
+                if (raw == null) { jlog("SEG_FAIL " + idx + " " + seg.url); sendHttp(c, new byte[0], "video/mp2t"); return; }
+                sendHttp(c, raw, "video/mp2t"); return;
             }
             if (path.startsWith("live/")) {
                 try {
@@ -636,12 +496,19 @@ public class Ysp extends Spider {
                             }
                         } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
                     }
-                    if (pb > 0 && sk != null) {
-                        String pl = (pe > pb + 60) ? programPlaylist(idx, pb, pe) : null;
-                        if (pl == null) pl = seekPlaylist(idx, sk, pb);
+                    if (pb > 0) {
+                        refreshServerTime();
+                        long edge = System.currentTimeMillis() / 1000L + serverOffsetSec - EDGE_LAG_SEC;
+                        if (pe <= pb) pe = edge;
+                        if (pe > edge) pe = edge;
+                        if (pe - pb > MAX_CATCHUP_SEC) pe = pb + MAX_CATCHUP_SEC;
+                        String pl = null;
+                        if (pe - pb >= 30) {
+                            CatchupSession cs = CATCHUP.session(idx, pb, pe);
+                            if (cs != null) pl = cs.playlist("http://127.0.0.1:" + proxyPort + "/");
+                        }
                         body = (pl != null ? pl : "#EXTM3U\n").getBytes("UTF-8");
-                        jlog("SEEK " + idx + " " + sk + " len=" + body.length);
-                        sendHttp(c, body, ctype); return;
+                        jlog("CATCHUP " + idx + " pb=" + pb + " pe=" + pe + " len=" + body.length);                        sendHttp(c, body, ctype); return;
                     }
                     String[] md = m3u8AndDir(idx, false);
                     if (md != null) {
@@ -668,329 +535,6 @@ public class Ysp extends Spider {
         } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t;
             try { c.close(); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
         }
-    }
-
-    private static final Map<String, String> PROG_PL = new java.util.LinkedHashMap<String, String>(8, 0.75f, true) {
-        protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 16; }
-    };
-
-    private static final Object SEG_LOCK = new Object();
-    private static final java.util.Map<String, java.util.List<String[]>> SEG_CACHE = new java.util.HashMap<String, java.util.List<String[]>>();
-    private static final java.util.Map<String, long[]> SEG_STATE = new java.util.HashMap<String, long[]>();
-    private static final java.util.Map<String, Boolean> SEG_DRM = new java.util.HashMap<String, Boolean>();
-    private static final java.util.Map<String, Boolean> PSEG_TAILED = new java.util.HashMap<String, Boolean>();
-
-    private static final java.util.Map<String, java.util.LinkedHashMap<String, Boolean>> SEG_RECENT = new java.util.HashMap<String, java.util.LinkedHashMap<String, Boolean>>();
-    private static final java.util.Map<String, java.util.LinkedHashMap<Long, String>> SEG_MEMO = new java.util.HashMap<String, java.util.LinkedHashMap<Long, String>>();
-
-    private static long[] stateOf(int idx) {
-        synchronized (SEG_LOCK) {
-            long[] st = SEG_STATE.get("t" + idx);
-            if (st == null) { st = new long[]{0L, 0L}; SEG_STATE.put("t" + idx, st); }
-            return st;
-        }
-    }
-
-    private static String keyOf(String url) {
-        if (url == null) return "";
-        int q = url.indexOf('?');
-        String p = q >= 0 ? url.substring(0, q) : url;
-        int sl = p.lastIndexOf('/');
-        return sl >= 0 ? p.substring(sl + 1) : p;
-    }
-
-    private static java.util.LinkedHashMap<String, Boolean> recentOf(int idx) {
-        synchronized (SEG_LOCK) {
-            java.util.LinkedHashMap<String, Boolean> m = SEG_RECENT.get("r" + idx);
-            if (m == null) {
-                m = new java.util.LinkedHashMap<String, Boolean>(32, 0.75f, true) {
-                    protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> e) { return size() > 48; }
-                };
-                SEG_RECENT.put("r" + idx, m);
-            }
-            return m;
-        }
-    }
-
-    private static boolean wasServed(int idx, String key) {
-        java.util.LinkedHashMap<String, Boolean> m = recentOf(idx);
-        synchronized (m) { return m.containsKey(key); }
-    }
-
-    private static void markServed(int idx, String key) {
-        java.util.LinkedHashMap<String, Boolean> m = recentOf(idx);
-        synchronized (m) { m.put(key, Boolean.TRUE); }
-    }
-
-    private static void clearServed(int idx) {
-        java.util.LinkedHashMap<String, Boolean> m = recentOf(idx);
-        synchronized (m) { m.clear(); }
-    }
-
-    private static java.util.LinkedHashMap<Long, String> memoOf(int idx) {
-        synchronized (SEG_LOCK) {
-            java.util.LinkedHashMap<Long, String> m = SEG_MEMO.get("m" + idx);
-            if (m == null) {
-                m = new java.util.LinkedHashMap<Long, String>(32, 0.75f, true) {
-                    protected boolean removeEldestEntry(java.util.Map.Entry<Long, String> e) { return size() > 64; }
-                };
-                SEG_MEMO.put("m" + idx, m);
-            }
-            return m;
-        }
-    }
-
-    private static double medianDur(java.util.List<String[]> segs) {
-        java.util.List<Double> ds = new java.util.ArrayList<Double>();
-        for (int i = 0; i < segs.size(); i++) {
-            try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
-        }
-        if (ds.isEmpty()) return 5.28;
-        java.util.Collections.sort(ds);
-        return ds.get(ds.size() / 2).doubleValue();
-    }
-
-    private static int bestBefore(java.util.List<String[]> segs, long t) {
-        int best = -1;
-        long bestSt = -1L;
-        for (int i = 0; i < segs.size(); i++) {
-            long st = stOf(segs.get(i));
-            if (st <= t && st > bestSt) { bestSt = st; best = i; }
-        }
-        return best;
-    }
-
-    private static int nextAfter(int idx, java.util.List<String[]> segs, long lastSt, String lastKey) {
-        for (int i = 0; i < segs.size(); i++) {
-            long st = stOf(segs.get(i));
-            if (st <= lastSt) continue;
-            String k = keyOf(segs.get(i)[2]);
-            if (lastKey != null && lastKey.length() > 0 && lastKey.equals(k)) continue;
-            if (wasServed(idx, k)) continue;
-            return i;
-        }
-        return -1;
-    }
-    private static final java.util.Map<String, Object> SEG_LOCKS = new java.util.HashMap<String, Object>();
-    private static final java.util.Map<String, String> SEEK_PU = new java.util.LinkedHashMap<String, String>(16, 0.75f, true) {
-        protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 64; }
-    };
-    private static final java.util.Map<String, Long> SEEK_PU_MS = new java.util.HashMap<String, Long>();
-    private static final long SEEK_PU_TTL_MS = 600000L;
-    private static final java.util.Map<String, Long> PU_FAIL = new java.util.HashMap<String, Long>();
-    private static final long PU_FAIL_TTL_MS = 30000L;
-    private static final long[] PU_FAIL_CH = new long[64];
-    private static final int[] PU_FAIL_N = new int[64];
-    private static final long PU_FAIL_LAST = 0L;
-
-    private static long stOf(String[] seg) {
-        if (seg == null || seg.length < 1) return -1L;
-        try { return Long.parseLong(seg[0]); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; return -1L; }
-    }
-
-    private static long starttimeOf(String url) {
-        if (url == null) return -1L;
-        int q = url.indexOf('?');
-        if (q < 0) return -1L;
-        String st = queryParam(url.substring(q + 1), "starttime");
-        if (st == null) return -1L;
-        try { return Long.parseLong(st); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; return -1L; }
-    }
-
-    private static int tsSyncScore(byte[] b) {
-        if (b == null || b.length < 188 * 3) return -1;
-        int total = Math.min(b.length / 188, 60);
-        if (total <= 0) return -1;
-        int ok = 0;
-        for (int i = 0; i < total; i++) if (b[i * 188] == 0x47) ok++;
-        return ok * 100 / total;
-    }
-
-    private static void dropSegCache(int idx) {
-        synchronized (SEG_LOCK) {
-            SEG_CACHE.remove("s" + idx);
-            SEG_DRM.remove("d" + idx);
-        }
-    }
-
-    private static Boolean drmOf(int idx) {
-        synchronized (SEG_LOCK) { return SEG_DRM.get("d" + idx); }
-    }
-
-    private static boolean psegTailed(int idx) {
-        synchronized (PSEG_TAILED) { return Boolean.TRUE.equals(PSEG_TAILED.get("t" + idx)); }
-    }
-
-    private static Object segFetchLock(int idx) {
-        synchronized (SEG_LOCK) {
-            Object o = SEG_LOCKS.get("l" + idx);
-            if (o == null) { o = new Object(); SEG_LOCKS.put("l" + idx, o); }
-            return o;
-        }
-    }
-
-    private static java.util.List<String[]> segInRange(String key, long t) {
-        synchronized (SEG_LOCK) {
-            java.util.List<String[]> cur = SEG_CACHE.get(key);
-            if (cur != null && !cur.isEmpty()) {
-                long lo = stOf(cur.get(0));
-                if (t >= lo - 900 && t <= lo + 900) return cur;
-            }
-        }
-        return null;
-    }
-
-    private static java.util.List<String[]> segList(int idx, long t) {
-        String key = "s" + idx;
-        java.util.List<String[]> cur = segInRange(key, t);
-        if (cur != null) return cur;
-        synchronized (segFetchLock(idx)) {
-            cur = segInRange(key, t);
-            if (cur != null) return cur;
-            String[] w = fetchSeekPlaylist(idx, t);
-            if (w == null) return null;
-            java.util.List<String[]> raw = parsePlaylist(w[0], w[1]);
-            long winSt = 0L;
-            for (int i = 0; i < raw.size(); i++) { long st = starttimeOf(raw.get(i)[2]); if (st > 0) { winSt = st; break; } }
-            if (winSt <= 0) winSt = t;
-            java.util.List<String[]> ok = new java.util.ArrayList<String[]>();
-            java.util.LinkedHashMap<String, Boolean> seen = new java.util.LinkedHashMap<String, Boolean>();
-            int dropped = 0;
-            for (int i = 0; i < raw.size(); i++) {
-                String u = raw.get(i)[2];
-                String k = keyOf(u);
-                if (k.length() == 0) { dropped++; continue; }
-                if (seen.containsKey(k)) { dropped++; continue; }
-                seen.put(k, Boolean.TRUE);
-                ok.add(new String[]{ String.valueOf(winSt), raw.get(i)[1], u });
-            }
-            if (ok.isEmpty()) return null;
-            synchronized (SEG_LOCK) {
-                SEG_CACHE.put(key, ok);
-                SEG_DRM.put("d" + idx, Boolean.valueOf("1".equals(w[2])));
-            }
-            jlog("PLSEG " + idx + " t=" + t + " n=" + ok.size() + " win=" + winSt + " drop=" + dropped
-                + " k0=" + keyOf(ok.get(0)[2]) + " k1=" + keyOf(ok.get(ok.size() - 1)[2]));
-            return ok;
-        }
-    }
-
-    private static int indexOfKey(java.util.List<String[]> segs, String key) {
-        if (key == null || key.length() == 0) return -1;
-        for (int i = 0; i < segs.size(); i++) if (key.equals(keyOf(segs.get(i)[2]))) return i;
-        return -1;
-    }
-
-    private static int firstUnservedFrom(int idx, java.util.List<String[]> segs, int from) {
-        for (int i = (from < 0 ? 0 : from); i < segs.size(); i++) {
-            String k = keyOf(segs.get(i)[2]);
-            if (!wasServed(idx, k)) return i;
-        }
-        return -1;
-    }
-
-    private static int byClock(java.util.List<String[]> segs, long t) {
-        long cur = stOf(segs.get(0));
-        if (cur <= 0) return -1;
-        for (int i = 0; i < segs.size(); i++) {
-            double d = 5.0;
-            try { d = Double.parseDouble(segs.get(i)[1]); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
-            if (t < cur + (long) Math.round(d)) return i;
-            cur += (long) Math.round(d);
-        }
-        return segs.size() - 1;
-    }
-
-    private static String psegByTime(int idx, long t) {
-        synchronized (segFetchLock(idx)) {
-            long[] state = stateOf(idx);
-            long lastT = state[0];
-            java.util.LinkedHashMap<Long, String> memo = memoOf(idx);
-            if (lastT > 0 && Math.abs(t - lastT) <= 1) {
-                String hit;
-                synchronized (memo) { hit = memo.get(Long.valueOf(t)); }
-                if (hit != null) { jlog("PSEG_REUSE " + idx + " t=" + t + " key=" + keyOf(hit)); return hit; }
-            }
-            java.util.List<String[]> segs = segList(idx, t);
-            if (segs == null || segs.isEmpty()) return null;
-            String lastKey = "";
-            if (lastT > 0) { synchronized (memo) { String lu = memo.get(Long.valueOf(lastT)); if (lu != null) lastKey = keyOf(lu); } }
-            long d = lastT > 0 ? t - lastT : Long.MIN_VALUE / 4;
-            String mode;
-            int pick = -1;
-            if (lastT > 0 && (d < -1 || d > 90)) { clearServed(idx); lastKey = ""; synchronized (PSEG_TAILED) { PSEG_TAILED.remove("t" + idx); } }
-            if (lastKey.length() > 0) {
-                mode = "adv";
-                int li = indexOfKey(segs, lastKey);
-                pick = firstUnservedFrom(idx, segs, li >= 0 ? li + 1 : 0);
-                if (pick < 0) {
-                    dropSegCache(idx);
-                    segs = segList(idx, t);
-                    if (segs == null || segs.isEmpty()) { jlog("PSEG_FETCHNULL " + idx + " t=" + t); return null; }
-                    li = indexOfKey(segs, lastKey);
-                    pick = firstUnservedFrom(idx, segs, li >= 0 ? li + 1 : 0);
-                }
-                if (pick < 0) { synchronized (PSEG_TAILED) { PSEG_TAILED.put("t" + idx, Boolean.TRUE); } jlog("PSEG_TAIL " + idx + " t=" + t + " n=" + segs.size()); return null; }
-            } else {
-                mode = "seek";
-                pick = byClock(segs, t);
-                if (pick < 0) pick = 0;
-                String pk = keyOf(segs.get(pick)[2]);
-                if (wasServed(idx, pk)) {
-                    int nx = firstUnservedFrom(idx, segs, pick + 1);
-                    if (nx >= 0) pick = nx;
-                }
-            }
-            String[] sel = segs.get(pick);
-            String kSel = keyOf(sel[2]);
-            state[0] = t;
-            state[1] = stOf(sel);
-            markServed(idx, kSel);
-            synchronized (PSEG_TAILED) { PSEG_TAILED.remove("t" + idx); }
-            synchronized (memo) { memo.put(Long.valueOf(t), sel[2]); }
-            jlog("PSEG_PICK " + idx + " t=" + t + " win=" + stOf(sel) + " i=" + pick + "/" + segs.size() + " m=" + mode + " key=" + kSel);
-            return sel[2];
-        }
-    }
-
-    private static String programPlaylist(int idx, long pb, long pe) {
-        refreshServerTime();
-        long nowSec = System.currentTimeMillis() / 1000 + serverOffsetSec;
-        if (pe > nowSec - 20) pe = nowSec - 20;
-        if (pe - pb < 60) return null;
-        if (pe - pb > 4 * 3600) pe = pb + 4 * 3600;
-        String key = idx + ":" + pb + ":" + pe;
-        synchronized (PROG_PL) { String c0 = PROG_PL.get(key); if (c0 != null) return c0; }
-        double dur = 5.28;
-        String[] w = fetchSeekPlaylist(idx, pb);
-        if (w == null) { jlog("PROGPL_NOSRC " + idx + " pb=" + pb + " pe=" + pe); return null; }
-        java.util.List<String[]> segs = parsePlaylist(w[0], w[1]);
-        java.util.List<Double> ds = new java.util.ArrayList<Double>();
-        for (int i = 0; i < segs.size(); i++) {
-            try { double d = Double.parseDouble(segs.get(i)[1]); if (d > 0) ds.add(Double.valueOf(d)); } catch (Throwable ignore) { if (ignore instanceof VirtualMachineError || ignore instanceof ThreadDeath) throw (Error) ignore;}
-        }
-        if (!ds.isEmpty()) {
-            java.util.Collections.sort(ds);
-            dur = ds.get(ds.size() / 2).doubleValue();
-        }
-        if (dur < 2 || dur > 15) dur = 5.28;
-        int count = (int) Math.floor((pe - pb) / dur);
-        if (count < 1) count = 1;
-        if (count > 5000) count = 5000;
-        StringBuilder sb = new StringBuilder();
-        sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n");
-        sb.append("#EXT-X-TARGETDURATION:").append((long) Math.ceil(dur) + 1).append("\n");
-        sb.append("#EXT-X-MEDIA-SEQUENCE:0\n");
-        for (int k = 0; k < count; k++) {
-            long t = pb + Math.round(k * dur);
-            sb.append("#EXTINF:").append(String.format(java.util.Locale.US, "%.3f", dur)).append(",\n");
-            sb.append("http://127.0.0.1:").append(proxyPort).append("/pseg/").append(idx).append("?t=").append(t).append("\n");
-        }
-        sb.append("#EXT-X-ENDLIST\n");
-        String out = sb.toString();
-        synchronized (PROG_PL) { PROG_PL.put(key, out); }
-        jlog("PROGPL " + idx + " pb=" + pb + " pe=" + pe + " dur=" + dur + " n=" + count);
-        return out;
     }
 
     private static void sendRedirect(Socket c, String location) {
@@ -1185,7 +729,7 @@ public class Ysp extends Spider {
     @Override
     public void init(Context context) throws Exception {
         ctx = context;
-        jlog("INIT pkg=" + context.getPackageName() + " arch=" + System.getProperty("os.arch") + " soTag=" + soTag());
+        jlog("INIT v=" + SO_VER + " pkg=" + context.getPackageName() + " arch=" + System.getProperty("os.arch") + " soTag=" + soTag());
         installCrashHandler();
         try { loadSo(context, "cmdhook"); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("HOOK_SO_FAIL " + t); }
         try { loadSo(context, "stdc++"); } catch (Throwable t) { if (t instanceof VirtualMachineError || t instanceof ThreadDeath) throw (Error) t; jlog("STDC_SO_FAIL " + t); }
