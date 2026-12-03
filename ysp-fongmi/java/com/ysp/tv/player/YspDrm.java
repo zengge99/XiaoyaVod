@@ -181,7 +181,8 @@ public final class YspDrm {
             if (type != 1 && type != 5) continue;
             int encStart = nalStart + PREFIX;
             if (encStart >= e0) continue;
-            int len = ((e0 - encStart - TRIM) / 16) * 16;
+            int avail0 = e0 - encStart - TRIM;
+            int len = avail0 <= 1 ? 0 : ((avail0 - 1) / 16) * 16;
             if (len <= 0) continue;
             cbcDecrypt(es, encStart, len, key, iv);
             out.add(new int[]{encStart, encStart + len});
@@ -233,7 +234,10 @@ public final class YspDrm {
         if (mode == 1) {
             len = avail;
         } else {
-            len = (avail / 16) * 16;
+            // 上游加密器的 off-by-one：最后一个 16 字节块即使刚好整块也保持明文。
+            // 即实际密文长度 = ((avail - 1) / 16) * 16；写成 avail/16*16 会在
+            // avail%16==0 时多解一个块，把画面最底一行宏块解坏。
+            len = avail <= 1 ? 0 : ((avail - 1) / 16) * 16;
         }
         if (len <= 0) return;
         int full = (len / 16) * 16;
