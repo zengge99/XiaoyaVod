@@ -546,6 +546,7 @@ public class Ysp extends Spider {
                 }
                 if (real == null) { jlog("PSEG_MISS " + idx + " t=" + t); sendHttp(c, new byte[0], "video/mp2t"); return; }
                 boolean drm = idx >= 0 && idx < CHANNELS.length && isEncrypted(CHANNELS[idx][2]);
+                jlog("PSEG_URL " + idx + " " + real);
                 byte[] praw = fetchUrlBytesRetry(real, 3);
                 if (praw != null && drm) {
                     int rawScore = tsSyncScore(praw);
