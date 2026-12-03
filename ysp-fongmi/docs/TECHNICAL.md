@@ -26,17 +26,17 @@ FongMi 下载 jar → DexClassLoader 加载 → 找 `com.github.catvod.spider.Ys
 - 非官方身份生成的 cKey 长度不同（586/618/660/671），liveinfo 虽返回 `iretcode=0` 和 playurl，但 CDN 对该 playurl 一律 HTTP 403；
 - 因此“让 native 在播放器进程里产出 682 字节的等价 cKey”是全部工作的核心。
 
-cKey 由 `libckeygenerator.so` 的 `CKeyFacade.GenCKey` 生成。`prebuilt/classes3.dex` 包含从央视频 APK 提取的 `CKey`/`CKeyGuard`/`BssIdentity`/`FakeContext` 等类（已 patch，见下）。
+cKey 由 `libckeygenerator.so` 的 `CKeyFacade.GenCKey` 生成。`CKey`/`CKeyGuard`/`BssIdentity`/`FakeContext` 等类已从原破解版 dex 全量重写为仓库内 Java 源码（`java/com/tencent/qqlive/tvkplayer/vinfo/ckey/`、`java/com/ysp/tv/`），不再依赖 prebuilt dex。
 
 ## 4. 三项关键改造
 
 ### 4.1 改包名 + FakeContext 伪装官方身份
 
-`classes3.dex` 里的 `FakeContext`（`com.ysp.tv.FakeContext`）继承 `ContextWrapper`，覆写 `getPackageName()` 等返回官方包名 `com.cctv.yangshipin.app.androidp`，让 native 从 Context 读到的身份是官方的。`CKey.init()` 内部会用 FakeContext 包装传入的 context。
+`java/com/ysp/tv/FakeContext.java`（`com.ysp.tv.FakeContext`）继承 `ContextWrapper`，覆写 `getPackageName()` 等返回官方包名 `com.cctv.yangshipin.app.androidp`，让 native 从 Context 读到的身份是官方的。`CKey.init()` 内部会用 FakeContext 包装传入的 context。
 
 ### 4.2 BssIdentity 三槽固化（native .bss 身份槽）
 
-反编译 `libckeygenerator.so` 可知 native 读 `.bss` 段几处身份字符串来决定 cKey。`smali/com/ysp/tv/ckey/BssIdentity.smali` 是 patch 过的版本：用 `Unsafe` 持续把三个槽写回官方值（watchdog 每 60ms）：
+反编译 `libckeygenerator.so` 可知 native 读 `.bss` 段几处身份字符串来决定 cKey。`java/com/ysp/tv/ckey/BssIdentity.java` 复刻了 patch 逻辑：用 `Unsafe` 持续把三个槽写回官方值（watchdog 每 60ms）：
 
 - Application 类名（决定 cKey 长度）
 - 官方包名
@@ -103,4 +103,4 @@ FongMi 的 iJK 内核只认 NONE/AES-128/SAMPLE-AES 系列，不认国密 SM4-CB
 
 - `ysp_spider.jar`：含 v7/arm64 两套 so + classes.dex + SM4 解密 dex + 启动优化，md5 `1c700cd3c662a66cf193c4f8c03a9951`
 - `config/config_local.json`：本地导入；`config/config_url.json`：网络导入
-- 全部源码、so、smali、构建脚本都在本目录，可完整重建
+- 全部源码、so、构建脚本都在本目录，可完整重建（不再需要 prebuilt dex / smali）

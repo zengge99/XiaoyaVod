@@ -21,10 +21,7 @@ ysp-fongmi/
 ├── native/                        native hook 源码（进程名伪装）
 │   ├── cmdhook_armv7.c
 │   └── cmdhook_arm64.c
-├── smali/                         反编译并 patch 过的关键 smali
-│   └── com/ysp/tv/ckey/BssIdentity.smali
-├── prebuilt/                      预编译依赖
-│   ├── classes3.dex               cKey/BssIdentity/FakeContext 所在的 dex（已 patch）
+├── prebuilt/                      预编译依赖（只剩 so）
 │   ├── armeabi-v7a/               libckeygenerator.so, libckguard.so
 │   └── arm64-v8a/                 libckeygenerator.so, libckguard.so, libstdc++.so, libcmdhook.so
 ├── config/                        导入用配置
@@ -55,15 +52,16 @@ export NDK_PATH=/path/to/android-ndk
 ./build.sh                    # 重建 ysp_spider.jar
 ```
 
-产物 md5 应以仓库内 `ysp_spider.jar.md5` 为准（51 频道 SM4 解密 + 启动优化 + dex 瘦身版，央视/卫视分组）。
+产物 md5 应以仓库内 `ysp_spider.jar.md5` 为准（51 频道 SM4 解密 + 启动优化 + 纯 Java 实现版，央视/卫视分组）。
 
-## dex 瘦身（2026-11-29）
+## cKey/smali 全量 Java 化（2026-12-03）
 
-`prebuilt/classes3.dex` 已从破解版央视频 APK 原样带进来的整包 dex（9.28 MB / 7518 类）裁剪为**仅保留插件实际可达链**的 1.61 MB / 687 类版本。
-- 裁剪方法：baksmali 全量反编译 → 从 Ysp/NetBridge/CKey/BssIdentity/CKeyFacade/CKeyGuard + so 反射目标（comm/AESUtil、ChallengeUtil、RSASignature）出发做传递闭包 → 删除不可达类 → smali assemble。
-- 砍掉的 6831 类全部是宿主 APK 的依赖树：androidx/media3、com/google/common(Guava)、kotlinx-coroutines、coil、okhttp3 等，插件运行路径完全不触及。
-- 双 ABI so（arm64-v8a + armeabi-v7a）**全部原样保留**，未做任何删减。
-- 效果：`classes.dex` 9.19 MB → 1.63 MB，jar 11.77 MB → 4.22 MB（约 -64%），功能链与 JNI 目标类已逐一核对齐全。
+原先依赖 `prebuilt/classes3.dex`（破解版 APK 裁剪 dex，含 CKey/CKeyGuard/BssIdentity/FakeContext 等 Kotlin 类）与 `smali/` patch 树。现已全部重写为本仓库 Java 源码，dex 与 smali 目录**已删除**：
+
+- `java/com/tencent/qqlive/tvkplayer/vinfo/ckey/`：CKeyFacade、CKeyGuard、GuardCodec、comm/*（AESUtil、ChallengeUtil、CompressUtil、RSASignature、VsReporter、VsUtils）
+- `java/com/ysp/tv/`：FakeContext、FakePm、BssIdentity、CKey、NativeMapsPresence
+- 663 个 kotlin 运行时类不再打包，`classes.dex` 1.63 MB → 约 100 KB；jar 4.2 MB → 2.8 MB（省下的是 dex，so 体积不变）
+- 约束：`CKeyFacade` / `CKeyGuard` 的包名、类名、native 方法名与签名必须与 `libckeygenerator.so` / `libckguard.so` 的 JNI 符号逐字一致（隐式绑定），改名前先 `nm -D` 核对
 
 ## 兼容老手机的 Spider 修复（2026-11-29）
 
