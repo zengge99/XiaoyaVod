@@ -19,7 +19,7 @@ import java.util.HashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.io.FileOutputStream;
 import java.io.ByteArrayOutputStream;
-import com.ysp.tv.player.CctvDrmSegmentDecryptor;
+import com.ysp.tv.player.YspDrm;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
@@ -475,9 +475,9 @@ public class Ysp extends Spider {
                 byte[] raw = fetchUrlBytesRetry(au, 3);
                 if (raw != null && drm) {
                     String name = replaySegName(idx, au);
-                    boolean sup = name != null && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(name);
+                    boolean sup = name != null && YspDrm.INSTANCE.supportsSegmentName(name);
                     if (sup) {
-                        byte[] dec = CctvDrmSegmentDecryptor.INSTANCE.decrypt(raw, name);
+                        byte[] dec = YspDrm.INSTANCE.decrypt(raw, name);
                         boolean same = dec == null || dec == raw || (dec.length == raw.length && java.util.Arrays.equals(dec, raw));
                         if (!same) raw = dec;
                         jlog("ABS_DRM " + (idx >= 0 ? CHANNELS[idx][1] : "?") + " name=" + name + " applied=" + (!same) + " n=" + raw.length);
@@ -503,8 +503,8 @@ public class Ysp extends Spider {
                         }
                         if (raw != null) {
                             boolean plain = tsName.contains("_dlna") || (md != null && md[2] != null && md[2].contains("encrypt=0"));
-                            boolean sup = !plain && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(tsName);
-                            byte[] dec = sup ? CctvDrmSegmentDecryptor.INSTANCE.decrypt(raw, tsName) : null;
+                            boolean sup = !plain && YspDrm.INSTANCE.supportsSegmentName(tsName);
+                            byte[] dec = sup ? YspDrm.INSTANCE.decrypt(raw, tsName) : null;
                             if (sup && dec != null) body = dec; else body = raw;
                             jlog("TS " + idx + " " + tsName + " plain=" + plain + " sup=" + sup + " n=" + body.length);
                         } else body = new byte[0];
@@ -535,6 +535,19 @@ public class Ysp extends Spider {
                 if (dot > 0) ip = ip.substring(0, dot);
                 try { idx = Integer.parseInt(ip); } catch (Throwable ignore) {}
                 long t = 0L;
+                YspDrm.PREFIX = 32; YspDrm.TRIM = 0; YspDrm.TYPES = 0; YspDrm.MODE = 0; YspDrm.GAP = 0;
+                String pxStr = queryParam(query, "px");
+                if (pxStr != null) { try { YspDrm.PREFIX = Integer.parseInt(pxStr); } catch (Throwable ignore) {} }
+                String trStr = queryParam(query, "tr");
+                if (trStr != null) { try { YspDrm.TRIM = Integer.parseInt(trStr); } catch (Throwable ignore) {} }
+                String gpStr = queryParam(query, "gp");
+                if (gpStr != null) { try { YspDrm.GAP = Integer.parseInt(gpStr); } catch (Throwable ignore) {} }
+                String ntStr = queryParam(query, "nt");
+                if (ntStr != null) { try { YspDrm.TYPES = Integer.parseInt(ntStr); } catch (Throwable ignore) {} }
+                String drStr = queryParam(query, "dr");
+                if (drStr != null) {
+                    try { YspDrm.MODE = Integer.parseInt(drStr); jlog("DRM_MODE " + YspDrm.MODE); } catch (Throwable ignore) {}
+                }
                 String tStr = queryParam(query, "t");
                 if (tStr != null) { try { t = Long.parseLong(tStr); } catch (Throwable ignore) {} }
                 String real = (idx >= 0 && t > 0) ? psegByTime(idx, t) : null;
@@ -551,8 +564,8 @@ public class Ysp extends Spider {
                 if (praw != null && drm) {
                     int rawScore = tsSyncScore(praw);
                     String name = replaySegName(idx, real);
-                    if (name != null && CctvDrmSegmentDecryptor.INSTANCE.supportsSegmentName(name)) {
-                        byte[] dec = CctvDrmSegmentDecryptor.INSTANCE.decrypt(praw, name);
+                    if (name != null && YspDrm.INSTANCE.supportsSegmentName(name)) {
+                        byte[] dec = YspDrm.INSTANCE.decrypt(praw, name);
                         boolean same = dec == null || dec == praw || (dec.length == praw.length && java.util.Arrays.equals(dec, praw));
                         int decScore = tsSyncScore(dec);
                         boolean useDec = !same && decScore >= 0 && (rawScore < 0 || decScore >= rawScore);

@@ -15,6 +15,7 @@ rm -rf build/yclass && mkdir -p build/yclass
 javac -encoding UTF-8 -source 8 -target 8 -cp "$ANDROID_JAR:stubs" -d build/yclass \
   stubs/com/github/catvod/crawler/Spider.java \
   java/com/ysp/svc/NetBridge.java \
+  java/com/ysp/tv/player/YspDrm.java \
   java/com/github/catvod/spider/Ysp.java
 
 echo "=== 2. d8 合并 dex（预编译的 cKey/BssIdentity dex + 本次 Java） ==="
@@ -25,6 +26,7 @@ rm -rf build/finaldex && mkdir -p build/finaldex
 "$D8" --output build/finaldex/ \
   prebuilt/classes3.dex \
   build/yclass/com/ysp/svc/NetBridge.class \
+  build/yclass/com/ysp/tv/player/YspDrm.class \
   build/yclass/com/github/catvod/spider/Ysp*.class
 
 echo "=== 3. 打包 jar（含 v7/arm64 两套 so） ==="
