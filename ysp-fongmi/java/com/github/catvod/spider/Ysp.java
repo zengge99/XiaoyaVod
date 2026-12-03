@@ -492,7 +492,7 @@ public class Ysp extends Spider {
                 String tStr = queryParam(query, "t");
                 if (tStr != null) { try { t = Long.parseLong(tStr); } catch (Throwable ignore) {} }
                 String real = (idx >= 0 && t > 0) ? psegByTime(idx, t) : null;
-                if (real == null && idx >= 0 && t > 0 && !PSEG_TAILED.get("t" + idx).booleanValue()) {
+                if (real == null && idx >= 0 && t > 0 && !Boolean.TRUE.equals(PSEG_TAILED.get("t" + idx))) {
                     dropSegCache(idx);
                     try { Thread.sleep(150L); } catch (Throwable ignore) {}
                     real = psegByTime(idx, t);
@@ -911,6 +911,7 @@ public class Ysp extends Spider {
             "/storage/emulated/0/Android/data/com.fongmi.android.t9/files/ysp_java.log",
             "/data/local/tmp/ysp_java.log"
         };
+        try { android.util.Log.i("Ysp", s); } catch (Throwable ignore) {}
         for (int i = 0; i < paths.length; i++) {
             try {
                 java.io.File f = new java.io.File(paths[i]);
