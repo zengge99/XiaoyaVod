@@ -1,21 +1,9 @@
 name: Spider Jar Gen CI
 
-on:
-  workflow_dispatch:
-  push:
-    paths:
-      - 'ysp-fongmi/**'
-      - 'app/**'
-      - '.github/workflows/main.yml'
-    paths-ignore:
-      - 'ysp-fongmi/ysp_spider.jar'
-      - 'ysp-fongmi/ysp_spider.jar.md5'
-      - 'jar/**'
-
+on: workflow_dispatch
 
 jobs:
   build:
-    if: github.actor != 'github-actions[bot]'
     runs-on: windows-latest
     
     steps:
