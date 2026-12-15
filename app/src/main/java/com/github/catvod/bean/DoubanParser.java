@@ -37,6 +37,9 @@ public class DoubanParser {
             String region = joinPrimitive(subject, "countries");
             String type = joinPrimitive(subject, "genres");
             String rating = getRating(subject);
+            if (rating == null) {
+                rating = info.getRating();
+            }
 
             info.setPlot(getString(subject, "intro"));
             info.setYear(year.isEmpty() ? info.getYear() : year);
@@ -44,7 +47,7 @@ public class DoubanParser {
             info.setActors(joinName(subject, "actors"));
             info.setDirector(joinName(subject, "directors"));
             info.setType(type.isEmpty() ? info.getType() : type);
-            info.setRating(rating.isEmpty() ? info.getRating() : rating);
+            info.setRating(rating);
 
             doubanCache.put(id, info);
             return info;
@@ -115,13 +118,22 @@ public class DoubanParser {
 
     private static String getRating(JsonObject subject) {
         if (subject == null || !subject.has("rating") || !subject.get("rating").isJsonObject()) {
-            return "";
+            return null;
         }
         JsonObject rating = subject.getAsJsonObject("rating");
         if (!rating.has("value") || rating.get("value").isJsonNull()) {
-            return "";
+            return null;
         }
         JsonElement value = rating.get("value");
-        return value.isJsonPrimitive() ? value.getAsString() : "";
+        if (!value.isJsonPrimitive()) {
+            return null;
+        }
+        try {
+            if (value.getAsDouble() == 0d) {
+                return "";
+            }
+        } catch (Exception ignored) {
+        }
+        return value.getAsString();
     }
 }
