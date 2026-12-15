@@ -130,7 +130,7 @@ public class DoubanParser {
         }
         try {
             if (value.getAsDouble() == 0d) {
-                return "";
+                return null;
             }
         } catch (Exception ignored) {
         }
