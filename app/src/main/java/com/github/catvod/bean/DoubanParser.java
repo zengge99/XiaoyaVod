@@ -1,107 +1,127 @@
 package com.github.catvod.bean;
 
-import org.jsoup.Jsoup;
-import org.jsoup.nodes.Document;
-import org.jsoup.nodes.Element;
-import org.jsoup.select.Elements;
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import com.github.catvod.net.OkHttp;
-import com.github.catvod.net.DoubanHtmlFetcher;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
 import java.util.HashMap;
+import java.util.Map;
 
 public class DoubanParser {
-    private static HashMap<String, DoubanInfo> doubanCache = new HashMap<>();
+
+    private static final HashMap<String, DoubanInfo> doubanCache = new HashMap<>();
+
+    private static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
     public static DoubanInfo getDoubanInfo(String id, DoubanInfo info) {
         if (id == null || id.isEmpty()) {
             return info;
         }
 
-        if (doubanCache.get(id) != null) {
-            return doubanCache.get(id);
+        DoubanInfo cached = doubanCache.get(id);
+        if (cached != null) {
+            return cached;
         }
 
         try {
-            String url = "https://movie.douban.com/subject/" + id + "/";
-            Map<String, String> header = new HashMap<>();
-            header.put("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36");
-            header.put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8");
-            header.put("Accept-Encoding", "gzip");
-            header.put("Accept-Language", "zh-CN,zh;q=0.9");
-            header.put("sec-fetch-site", "none");
-            header.put("sec-fetch-mode", "navigate");
-            header.put("sec-fetch-dest", "document");
-            header.put("priority", "u=0, i");
-            //Document doc = Jsoup.parse(OkHttp.gzipstring(url, header));
-            Document doc = Jsoup.parse(DoubanHtmlFetcher.getDoubanHtml(url));
-
-            // 解析剧情简介
-            String plot = doc.select("#link-report-intra span[property=v:summary]").text().trim();
-
-            // 解析年份
-            Element yearElement = doc.selectFirst(".year");
-            String year = yearElement != null ? yearElement.text().replaceAll("[()]", "") : "";
-            year = (year == null || year.isEmpty()) ? info.getYear() : year;
-
-            // 解析国家地区
-            String region = parseRegion(doc.html());
-            region = (region == null || region.isEmpty()) ? info.getRegion() : region;
-
-            // 解析演员列表
-            Elements actorElements = doc.select("meta[property^=video:actor]");
-            List<String> actorList = new ArrayList<>();
-            for (Element el : actorElements) {
-                actorList.add(el.attr("content"));
+            JsonObject subject = fetch("movie", id);
+            if (isEmpty(subject)) {
+                subject = fetch("tv", id);
             }
-            String actors = String.join("/", actorList);
-
-            // 解析导演
-            Element directorElement = doc.selectFirst("meta[property=video:director]");
-            String director = directorElement != null ? directorElement.attr("content") : "";
-
-            // 解析类型
-            Element genreElement = doc.selectFirst("span.pl:containsOwn(类型:)");
-            Elements typeElements = genreElement != null ? genreElement.parent().select("span[property=v:genre]")
-                    : new Elements();
-            List<String> typeList = new ArrayList<>();
-            for (Element el : typeElements) {
-                typeList.add(el.text());
+            if (subject == null) {
+                return info;
             }
-            String type = String.join("/", typeList);
-            type = (type == null || type.isEmpty()) ? info.getType() : type;
 
-            // 解析评分
-            Element ratingElement = doc.selectFirst("strong.ll.rating_num[property=v:average]");
-            String rating = ratingElement != null ? ratingElement.text().trim() : "";
-            rating = (rating == null || rating.isEmpty()) ? info.getRating() : rating;
+            String year = getString(subject, "year");
+            String region = joinPrimitive(subject, "countries");
+            String type = joinPrimitive(subject, "genres");
+            String rating = getRating(subject);
 
-            // 构建结果对象
-            info.setPlot(plot);
-            info.setYear(year);
-            info.setRegion(region);
-            info.setActors(actors);
-            info.setDirector(director);
-            info.setType(type);
-            info.setRating(rating);
+            info.setPlot(getString(subject, "intro"));
+            info.setYear(year.isEmpty() ? info.getYear() : year);
+            info.setRegion(region.isEmpty() ? info.getRegion() : region);
+            info.setActors(joinName(subject, "actors"));
+            info.setDirector(joinName(subject, "directors"));
+            info.setType(type.isEmpty() ? info.getType() : type);
+            info.setRating(rating.isEmpty() ? info.getRating() : rating);
 
             doubanCache.put(id, info);
             return info;
         } catch (Exception e) {
-            return new DoubanInfo();
+            return info;
         }
     }
 
-    private static String parseRegion(String html) {
-        Pattern pattern = Pattern.compile("<span class=\"pl\">制片国家/地区:</span>[\\s\\n]*([^<]+)");
-        Matcher matcher = pattern.matcher(html);
-        if (matcher.find()) {
-            return matcher.group(1).trim();
+    private static JsonObject fetch(String kind, String id) {
+        String url = "https://m.douban.com/rexxar/api/v2/" + kind + "/" + id;
+        Map<String, String> header = new HashMap<>();
+        header.put("User-Agent", UA);
+        header.put("Referer", "https://m.douban.com/" + kind + "/subject/" + id + "/");
+        try {
+            String body = OkHttp.string(url, header);
+            if (body == null || body.trim().isEmpty()) {
+                return null;
+            }
+            JsonElement element = JsonParser.parseString(body);
+            return element.isJsonObject() ? element.getAsJsonObject() : null;
+        } catch (Exception e) {
+            return null;
         }
-        return "";
+    }
+
+    private static boolean isEmpty(JsonObject subject) {
+        return subject == null || getString(subject, "title").isEmpty();
+    }
+
+    private static String getString(JsonObject subject, String key) {
+        if (subject == null || !subject.has(key)) {
+            return "";
+        }
+        JsonElement element = subject.get(key);
+        return element != null && element.isJsonPrimitive() ? element.getAsString() : "";
+    }
+
+    private static String joinPrimitive(JsonObject subject, String key) {
+        if (subject == null || !subject.has(key) || !subject.get(key).isJsonArray()) {
+            return "";
+        }
+        StringBuilder builder = new StringBuilder();
+        for (JsonElement element : subject.getAsJsonArray(key)) {
+            if (element.isJsonPrimitive()) {
+                if (builder.length() > 0) builder.append("/");
+                builder.append(element.getAsString());
+            }
+        }
+        return builder.toString();
+    }
+
+    private static String joinName(JsonObject subject, String key) {
+        if (subject == null || !subject.has(key) || !subject.get(key).isJsonArray()) {
+            return "";
+        }
+        StringBuilder builder = new StringBuilder();
+        for (JsonElement element : subject.getAsJsonArray(key)) {
+            if (element.isJsonObject()) {
+                String name = getString(element.getAsJsonObject(), "name");
+                if (!name.isEmpty()) {
+                    if (builder.length() > 0) builder.append("/");
+                    builder.append(name);
+                }
+            }
+        }
+        return builder.toString();
+    }
+
+    private static String getRating(JsonObject subject) {
+        if (subject == null || !subject.has("rating") || !subject.get("rating").isJsonObject()) {
+            return "";
+        }
+        JsonObject rating = subject.getAsJsonObject("rating");
+        if (!rating.has("value") || rating.get("value").isJsonNull()) {
+            return "";
+        }
+        JsonElement value = rating.get("value");
+        return value.isJsonPrimitive() ? value.getAsString() : "";
     }
 }
